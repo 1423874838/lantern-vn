@@ -1,5 +1,5 @@
 import { KINDS, MODELS } from './story.js';
-import { apiEndpoint, BACKGROUND_PARAMS, composeDecisionPrompt, composeTagPrompt, DEFAULT_TEMPLATES, DIRECTOR_GUIDE, filterText, readKey, remembersKey, SAMPLERS, saveKey, SCHEDULES, STORY_RULES, TAG_WRITING_GUIDE, TYPEWRITER_SPEEDS, validateRegex } from './preferences.js';
+import { apiEndpoint, BACKGROUND_PARAMS, composeBatchTagPrompt, composeDecisionPrompt, composeTagPrompt, DEFAULT_TEMPLATES, DIRECTOR_GUIDE, filterText, readKey, remembersKey, SAMPLERS, saveKey, SCHEDULES, STORY_RULES, TAG_WRITING_GUIDE, TYPEWRITER_SPEEDS, validateRegex } from './preferences.js';
 import { isV5 } from './providers.js';
 
 const sections = { general: '演出', regex: '正则', novel: 'NovelAI', api: '副 API', templates: '生图提示词' };
@@ -415,24 +415,33 @@ export function showSettings(container, theater, selected = 'general') {
         rosterBox.append(rosterHelp, rosterList, addRosterBtn);
         form.append(rosterBox);
 
-        const decision = add('副 API · 逐段判定指导词', 'textarea', prefs.directorGuide, { rows: 8, required: true, maxLength: 10000 });
+        const decision = add('副 API · 整条编排指导词', 'textarea', prefs.directorGuide, { rows: 8, required: true, maxLength: 10000 });
         const common = add('副 API · 三类生图共用写法', 'textarea', prefs.tagGuide, { rows: 6, required: true, maxLength: 10000 });
         const prompts = Object.fromEntries(Object.entries(KINDS).map(([kind, label]) => [kind, add(`${label}提示词`, 'textarea', prefs.templates[kind], { rows: 7, required: true, maxLength: 10000 })]));
-        help('判定请求使用逐段判定指导词。生图标签请求使用对应素材提示词和共用写法。下方可展开查看实际发送的系统提示词（包含 JSON 输出格式）。');
+        help('每条回复只编排一次。需要新图时，再一次生成全部 Tag。批量预览展示三类模板，实际只发送本次用到的模板。手动重写单张图的 Tag 时使用对应的单图提示词。');
         const preview = node('details');
         preview.className = 'lv-advanced lv-prompt-preview';
         preview.append(node('summary', '预览发给副 API 的系统提示词'));
         const target = node('select');
         target.setAttribute('aria-label', '预览请求类型');
-        for (const [id, name] of Object.entries({ decision: '逐段判定', ...KINDS })) target.add(new Option(name, id));
+        target.add(new Option('整条编排', 'decision'));
+        target.add(new Option('批量 Tag（三类模板）', 'batch'));
+        for (const [id, name] of Object.entries(KINDS)) target.add(new Option('单图 · ' + name, id));
         const output = node('textarea');
         output.setAttribute('aria-label', '完整系统提示词');
         output.readOnly = true;
         output.rows = 12;
         const refresh = () => {
-            output.value = target.value === 'decision' ? composeDecisionPrompt(decision.value.trim())
-                : composeTagPrompt(prompts[target.value].value.trim(), common.value.trim(), target.value);
+            const guide = common.value.trim() || TAG_WRITING_GUIDE;
+            if (target.value === 'decision') {
+                output.value = composeDecisionPrompt(decision.value.trim() || DIRECTOR_GUIDE);
+            } else if (target.value === 'batch') {
+                output.value = composeBatchTagPrompt(readTemplates(), guide);
+            } else {
+                output.value = composeTagPrompt(readTemplates()[target.value], guide, target.value);
+            }
         };
+        const readTemplates = () => Object.fromEntries(Object.entries(prompts).map(([kind, field]) => [kind, field.value.trim() || DEFAULT_TEMPLATES[kind]]));
         for (const field of [decision, common, ...Object.values(prompts)]) field.addEventListener('input', refresh);
         target.addEventListener('change', refresh);
         preview.append(target, output);
@@ -455,7 +464,7 @@ export function showSettings(container, theater, selected = 'general') {
                 }));
             next.directorGuide = decision.value.trim() || DIRECTOR_GUIDE;
             next.tagGuide = common.value.trim() || TAG_WRITING_GUIDE;
-            next.templates = Object.fromEntries(Object.entries(prompts).map(([kind, field]) => [kind, field.value.trim() || DEFAULT_TEMPLATES[kind]]));
+            next.templates = readTemplates();
         });
     }
 }

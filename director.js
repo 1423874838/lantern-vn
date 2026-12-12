@@ -1,5 +1,5 @@
 import { artworkFor, EMOTE_TYPES, FX_TYPES, isViewerName, KINDS, MOTION_TYPES, normalizeLabel, WEATHER_TYPES } from './story.js';
-import { composeDecisionPrompt, composeTagPrompt } from './preferences.js';
+import { composeBatchTagPrompt, composeDecisionPrompt, composeTagPrompt } from './preferences.js';
 
 const text = (value, limit = 200) => typeof value === 'string' ? value.trim().slice(0, limit) : '';
 export const VISUAL_FIELDS = {
@@ -160,16 +160,51 @@ function parseSegmentEffect(row, segment) {
     return Object.keys(effect).length ? effect : null;
 }
 
-export function validatePlan(raw, segments, previous, kinds, memory, viewer, { fanworkRoster = [], effectsOut = null } = {}) {
+// Send long state blocks once per request. The short IDs only exist on the wire;
+// all persisted jobs, effects, CG spans and artwork still use the original IDs.
+function packSegments(segments) {
+    const refs = new Map();
+    const stateTexts = {};
+    function ref(value) {
+        if (!value) return undefined;
+        if (!refs.has(value)) {
+            const id = 'r' + (refs.size + 1);
+            refs.set(value, id);
+            stateTexts[id] = value;
+        }
+        return refs.get(value);
+    }
+    const rows = segments.map((segment, index) => ({
+        id: 's' + (index + 1), actor: segment.actor || undefined, speaker: segment.speaker || undefined,
+        viewerSpeaking: segment.viewerSpeaking || undefined, inner: segment.inner || undefined,
+        spatialState: ref(segment.spatialState), appearanceState: ref(segment.appearanceState),
+        text: segment.text,
+    }));
+    return { stateTexts, segments: rows };
+}
+
+function orderedResults(rows, ids, label) {
+    if (!Array.isArray(rows)) throw new Error('副 API 未返回' + label + '数组。');
+    const expected = new Set(ids);
+    const indexed = new Map();
+    for (const row of rows) {
+        if (!expected.has(row?.id)) throw new Error(label + '含有未知编号，已停止处理。');
+        if (indexed.has(row.id)) throw new Error(label + '编号重复（' + row.id + '），已停止处理。');
+        indexed.set(row.id, row);
+    }
+    const missing = ids.filter(id => !indexed.has(id));
+    if (missing.length) throw new Error(label + '缺少 ' + missing.length + ' 项（' + missing.slice(0, 5).join('、') + '）。');
+    return ids.map(id => indexed.get(id));
+}
+
+export function validatePlan(raw, segments, previous, kinds, memory, viewer, { fanworkRoster = [], effectsOut = null, inputIds } = {}) {
     const parsed = parseJson(raw);
-    if (!Array.isArray(parsed?.segments)) throw new Error('副 API 未返回逐段演出判定。');
-    const rows = new Map(parsed.segments.filter(row => row && typeof row.id === 'string').map(row => [row.id, row]));
-    if (segments.some(segment => !rows.has(segment.id))) throw new Error('副 API 漏判了正文段落，请重试或更换模型。');
+    const rows = orderedResults(parsed?.segments, inputIds ?? segments.map(s => s.id), '逐段编排');
     const state = structuredClone(previous);
     const plan = [];
     let activeCgItem = null;
-    for (const segment of segments) {
-        const row = rows.get(segment.id);
+    for (const [index, segment] of segments.entries()) {
+        const row = rows[index];
         if (effectsOut) {
             const effect = parseSegmentEffect(row, segment);
             if (effect) effectsOut[segment.id] = effect;
@@ -257,35 +292,78 @@ export function validatePlan(raw, segments, previous, kinds, memory, viewer, { f
     return plan;
 }
 
+// Reserve output for the whole response without silently splitting a long job.
+function batchOptions(count, perItem) {
+    return { maxTokens: Math.min(32768, Math.max(4096, 512 + count * perItem)), timeoutMs: 300000 };
+}
+
 export async function planReply(completion, segments, state, memory, kinds, signal, { guide, reusable = [], viewer = '', fanworkRoster = [], cardHints = [], worldInfo = null } = {}) {
-    const plan = [];
+    signal?.throwIfAborted();
     const effects = {};
-    const working = structuredClone(state);
-    for (let i = 0; i < segments.length; i += 12) {
-        signal?.throwIfAborted();
-        const batch = segments.slice(i, i + 12);
-        const actors = new Set(batch.map(segment => normalizeLabel(segment.actor)));
-        const reusableVisuals = reusable.filter(entry => entry.kind !== 'sprite' || actors.has(normalizeLabel(entry.visual.actor)))
-            .slice(0, 35).map(({ kind, visual }) => ({ kind, ...visual }));
-        const result = await completion(composeDecisionPrompt(guide), {
-            allowedKinds: kinds, previous: { ...working, cg: working.cg.slice(-18) }, visualMemory: memory,
-            worldInfo: worldInfo || undefined,
-            cardHints: cardHints.slice(0, 8),
-            fanworkRoster: fanworkRoster.slice(0, 24),
-            viewer: { name: viewer },
-            reusableVisuals,
-            segments: batch.map(segment => ({ id: segment.id, actor: segment.actor, speaker: segment.speaker,
-                viewerSpeaking: segment.viewerSpeaking, inner: segment.inner,
-                spatialState: segment.spatialState || undefined,
-                appearanceState: segment.appearanceState || undefined,
-                text: segment.text.slice(0, 2200) })),
-        }, signal, { maxTokens: 4200 });
-        const approved = validatePlan(result, batch, working, kinds, memory, viewer, { fanworkRoster, effectsOut: effects });
-        for (const item of approved) applyState(working, item);
-        plan.push(...approved);
-    }
+    if (!segments.length) return Object.assign([], { effects });
+    const actors = new Set(segments.map(segment => normalizeLabel(segment.actor)));
+    const reusableVisuals = reusable.filter(entry => entry.kind !== 'sprite' || actors.has(normalizeLabel(entry.visual.actor)))
+        .slice(0, 35).map(({ kind, visual }) => ({ kind, ...visual }));
+    const packed = packSegments(segments);
+    const result = await completion(composeDecisionPrompt(guide), {
+        allowedKinds: kinds, previous: { ...state, cg: state.cg.slice(-18) }, visualMemory: memory,
+        worldInfo: worldInfo || undefined, cardHints: cardHints.slice(0, 8), fanworkRoster: fanworkRoster.slice(0, 24),
+        viewer: { name: viewer }, reusableVisuals, ...packed,
+    }, signal, batchOptions(segments.length, 160));
+    signal?.throwIfAborted();
+    const plan = validatePlan(result, segments, state, kinds, memory, viewer, {
+        fanworkRoster, effectsOut: effects, inputIds: packed.segments.map(row => row.id),
+    });
     plan.effects = effects;
     return plan;
+}
+
+export async function makeBatchTags(completion, requests, signal, {
+    templates, guide, memory, viewer = '', fanworkRoster = [], cardHints = [], worldInfo = null,
+} = {}) {
+    signal?.throwIfAborted();
+    if (!requests.length) return new Map();
+    const kinds = [...new Set(requests.map(({ item }) => item.kind))];
+    const segments = [...new Map(requests.map(({ segment }) => [segment.id, segment])).values()];
+    const packed = packSegments(segments);
+    const segmentIds = new Map(segments.map((s, i) => [s.id, packed.segments[i].id]));
+    const priorIds = new Map();
+    const priorSprites = {};
+    const roster = new Set(kinds.includes('cg') ? fanworkRoster.slice(0, 24) : []);
+    const tasks = requests.map(({ item, segment, model, prior }, index) => {
+        if (item.kind === 'sprite') {
+            const match = matchFanwork(item.visual.actor, fanworkRoster);
+            if (match) roster.add(match);
+            if (prior && !priorIds.has(prior.id)) {
+                const id = 'p' + (priorIds.size + 1);
+                priorIds.set(prior.id, id);
+                priorSprites[id] = {
+                    appearance: prior.recipe.appearance?.slice(0, 1000), tags: prior.recipe.prompt?.slice(0, 1500),
+                };
+            }
+        }
+        return {
+            id: 't' + (index + 1), kind: item.kind, targetModel: model, acceptedChange: item.visual,
+            segmentId: segmentIds.get(segment.id), priorSprite: priorIds.get(prior?.id),
+            camera: item.kind === 'cg' ? (item.visual.nsfwActive ? 'third-person-allowed' : 'first-person') : undefined,
+        };
+    });
+    const raw = await completion(composeBatchTagPrompt(templates, guide, kinds), {
+        viewer: { name: viewer }, visualMemory: memory, worldInfo: worldInfo || undefined,
+        cardHints: kinds.some(kind => kind !== 'background') ? cardHints.slice(0, 8) : undefined,
+        fanworkRoster: roster.size ? [...roster] : undefined, priorSprites: priorIds.size ? priorSprites : undefined,
+        ...packed, tasks,
+    }, signal, batchOptions(tasks.length, 512));
+    signal?.throwIfAborted();
+    const rows = orderedResults(parseJson(raw)?.tags, tasks.map(task => task.id), '批量标签');
+    // Validate the complete set before saving any tags or spending Anlas.
+    return new Map(rows.map((row, i) => {
+        if (typeof row.positive !== 'string' || !row.positive.trim() || typeof row.negative !== 'string'
+            || (row.kind != null && row.kind !== tasks[i].kind)) {
+            throw new Error('任务 ' + row.id + ' 的标签或素材类型无效。');
+        }
+        return [requests[i].item.id, { positive: text(row.positive, 3500), negative: text(row.negative, 1400) }];
+    }));
 }
 
 export async function makeTags(completion, template, item, segment, memory, signal, priorSprite = null, guide, viewer = '', options = {}) {

@@ -1,6 +1,6 @@
 import { artworkFor, buildImageRequest, buildStory, filterStory, isViewerName, KINDS, MODELS, normalizeLabel, SIZE } from './story.js';
 import { createHost, demoAssets, demoChat, readImage } from './host.js';
-import { actorNamesMatch, actorSpriteSeed, bookAt, describeVisual, effectiveCues, makeTags, planReply, previousSpriteId, replySegments, reusableAsset, reuseCatalog, stageSprites, VISUAL_FIELDS, visualState } from './director.js';
+import { actorNamesMatch, actorSpriteSeed, bookAt, describeVisual, effectiveCues, makeBatchTags, makeTags, planReply, previousSpriteId, replySegments, reusableAsset, reuseCatalog, stageSprites, VISUAL_FIELDS, visualState } from './director.js';
 import { modelForKind } from './preferences.js';
 import { isV5 } from './providers.js';
 import { showSettings } from './settings-ui.js';
@@ -452,27 +452,33 @@ class Theater {
         const viewer = session.viewer || '';
         const cardHints = session.cardHints || [];
         const settings = structuredClone(this.settings);
-        let profile;
-        try { profile = this.activeProfile(); }
-        catch (error) { this.announce(error.message); return; }
         const controller = new AbortController();
         const { signal } = controller;
         this.discardedJobs.delete(jobKey);
         this.activeDirectionJobKey = jobKey;
         this.directionRequest = controller;
         if (this.drawer === 'direction') this.renderDirection();
-        const complete = (...args) => this.host.complete(profile, ...args);
-        const commit = async (job, seedEntry = null) => {
+        // Planning and tagging use one snapshot. A pure image retry needs neither
+        // a side API profile nor another worldbook lookup.
+        let context;
+        const loadContext = async () => {
+            if (!context) {
+                const profile = this.activeProfile();
+                const memory = bookAt(floor, settings.useBook);
+                const worldInfo = await this.host.readWorldbooks(settings.worldbooks, [session.chat[floor]?.mes]);
+                context = { complete: (...args) => this.host.complete(profile, ...args), memory, worldInfo };
+            }
+            signal.throwIfAborted();
+            return context;
+        };
+        const commit = async (job, seeds = null) => {
             if (this.discardedJobs.has(jobKey)) throw new DOMException('Aborted', 'AbortError');
             signal.throwIfAborted();
             if (this.session()?.key !== session.key) throw new Error('聊天已切换，已结束本次编排。');
             const saved = await this.mutateRoom(room => {
                 room.direction ||= {};
                 room.direction[jobKey] = structuredClone(job);
-                if (seedEntry?.actorKey && Number.isInteger(seedEntry.seed)) {
-                    room.actorSeeds ||= {};
-                    room.actorSeeds[seedEntry.actorKey] = seedEntry.seed;
-                }
+                if (seeds?.size) room.actorSeeds = { ...room.actorSeeds, ...Object.fromEntries(seeds) };
             });
             if (!saved) throw new Error('编排进度未写入。可以重新打开当前回复重试。');
         };
@@ -480,11 +486,10 @@ class Theater {
         try {
             // 阶段 1：编排中
             if (!job) {
-                this.setProgress('编排中…');
+                this.setProgress(`整条编排中 · ${segments.length} 段`);
                 this.announce(`编排中：正在判定 ${segments.length} 段正文的演出变化…`);
                 const previous = visualState(this.frames, origin, session.room.direction);
-                const memory = bookAt(floor, settings.useBook);
-                const worldInfo = await this.host.readWorldbooks(settings.worldbooks, [session.chat[floor]?.mes]);
+                const { complete, memory, worldInfo } = await loadContext();
                 const reusable = reuseCatalog(this.host.library(), session.room.direction);
                 const plan = await planReply(complete, segments, previous, memory, settings.kinds, signal, {
                     guide: settings.directorGuide, reusable, viewer,
@@ -499,11 +504,10 @@ class Theater {
                 return;
             }
 
-            const memory = bookAt(floor, settings.useBook);
-            const worldInfo = await this.host.readWorldbooks(settings.worldbooks, [session.chat[floor]?.mes]);
-
             // 预筛选：跳过玩家自身立绘、复用已有素材，得到实际需要生成的新图列表
             const pendingItems = [];
+            const library = this.host.library();
+            const catalog = reuseCatalog(library, this.session()?.room.direction);
             for (const item of job.plan) {
                 if (this.discardedJobs.has(jobKey)) throw new DOMException('Aborted', 'AbortError');
                 signal.throwIfAborted();
@@ -513,8 +517,7 @@ class Theater {
                     if (!job.skipped.includes(item.id)) job.skipped.push(item.id);
                     continue;
                 }
-                const library = this.host.library();
-                const cached = reusableAsset(item, reuseCatalog(library, this.session()?.room.direction));
+                const cached = reusableAsset(item, catalog);
                 const candidate = library.find(asset => asset.id === cached);
                 let assetId = library.find(asset => asset.id === item.assetId)?.id;
                 if (!assetId && candidate && await this.host.hasImage(candidate.url, signal)) {
@@ -531,39 +534,42 @@ class Theater {
 
             const totalNeeded = pendingItems.length;
 
-            // 阶段 2：Tag 生成中（仅调用副 API）
+            // 阶段 2：整批生成缺少的标签，校验完成后一次保存。兼容旧版逐项保存的任务。
             if (totalNeeded > 0) {
-                let doneTags = pendingItems.filter(item => Boolean(job.tags[item.id])).length;
-                this.setProgress(`Tag 生成中 (${doneTags}/${totalNeeded})`);
-                for (const item of pendingItems) {
-                    if (this.discardedJobs.has(jobKey)) throw new DOMException('Aborted', 'AbortError');
-                    signal.throwIfAborted();
-                    if (job.tags[item.id]) continue;
-                    const segment = segments.find(value => value.id === item.frame);
-                    if (!segment) throw new Error('正文分段已变化，请保持原来的正则设置后重试。');
-                    const kind = item.kind;
-                    const model = modelForKind(settings.novel, kind);
-                    this.setProgress(`Tag 生成中 (${doneTags}/${totalNeeded})`);
-                    const priorId = kind === 'sprite' ? previousSpriteId(this.frames, item, this.session()?.room ?? {}) : null;
-                    const prior = this.host.library().find(asset => asset.id === priorId)?.recipe;
-                    const priorSprite = prior ? { appearance: prior.appearance?.slice(0, 1000), tags: prior.prompt?.slice(0, 1500) } : null;
+                job.tags ||= {};
+                const missing = pendingItems.filter(item => !job.tags[item.id]?.positive);
+                if (missing.length) {
+                    this.setProgress(`批量生成 Tag · ${missing.length} 张`);
+                    const { complete, memory, worldInfo } = await loadContext();
+                    const room = this.session().room;
+                    const byFrame = new Map(segments.map(segment => [segment.id, segment]));
+                    const requests = missing.map(item => {
+                        const segment = byFrame.get(item.frame);
+                        if (!segment) throw new Error('正文分段已变化，请保持原来的正则设置后重试。');
+                        const priorId = item.kind === 'sprite' ? previousSpriteId(this.frames, item, room) : null;
+                        const prior = priorId ? library.find(asset => asset.id === priorId && asset.recipe) : null;
+                        return { item, segment, model: modelForKind(settings.novel, item.kind), prior };
+                    });
                     let tags;
                     try {
-                        tags = await makeTags(complete, settings.templates[kind], item, segment, memory, signal, priorSprite, settings.tagGuide, viewer, {
-                            fanworkRoster: settings.fanworkRoster, cardHints, model, worldInfo,
+                        tags = await makeBatchTags(complete, requests, signal, {
+                            templates: settings.templates, guide: settings.tagGuide, memory, viewer,
+                            fanworkRoster: settings.fanworkRoster, cardHints, worldInfo,
                         });
                     } catch (err) {
                         if (signal.aborted) throw err;
-                        throw new Error(`Tag 生成失败（第 ${doneTags + 1}/${totalNeeded} 张 · ${KINDS[kind]}）：${err.message}`);
+                        throw new Error(`批量 Tag 生成失败。编排已保留，本次未出图。${err.message}`);
                     }
-                    const lockedSeed = kind === 'sprite'
-                        ? (actorSpriteSeed(item.visual.actor, this.session()?.room ?? {}, this.host.library()) ?? prior?.seed ?? crypto.getRandomValues(new Uint32Array(1))[0])
-                        : crypto.getRandomValues(new Uint32Array(1))[0];
-                    job.tags[item.id] = { ...tags, seed: lockedSeed };
-                    doneTags += 1;
-                    await commit(job, kind === 'sprite' ? { actorKey: normalizeLabel(item.visual.actor), seed: lockedSeed } : null);
-                    this.setProgress(`Tag 生成中 (${doneTags}/${totalNeeded})`);
-                    if (this.drawer === 'direction') this.renderDirection();
+                    const seeds = new Map();
+                    for (const { item, prior } of requests) {
+                        const actor = item.kind === 'sprite' ? item.visual.actor : '';
+                        const key = normalizeLabel(actor);
+                        const locked = key ? seeds.get(key) ?? actorSpriteSeed(actor, room, library) ?? prior?.recipe.seed : null;
+                        const seed = locked ?? crypto.getRandomValues(new Uint32Array(1))[0];
+                        if (key) seeds.set(key, seed);
+                        job.tags[item.id] = { ...tags.get(item.id), seed };
+                    }
+                    await commit(job, seeds);
                 }
 
                 // 阶段 3：NAI 出图中（仅调用 NovelAI 接口，绝不再调用副 API）

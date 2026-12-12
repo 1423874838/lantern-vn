@@ -4,7 +4,7 @@ const NOVEL_URL = 'https://image.novelai.net/ai/generate-image';
 export function isV5(model) { return /^nai-diffusion-5-(?:full|curated)$/.test(model); }
 export function isV4(model) { return /^nai-diffusion-4(?:-5)?-(?:full|curated)$/.test(model); }
 
-async function proxyRequest(context, target, key, body, signal, request) {
+async function proxyRequest(context, target, key, body, signal, request, timeoutMs = 120000) {
     const query = body === undefined;
     const useProxy = Boolean(globalThis.__TAURITAVERN__ || globalThis.__TAURI_RUNNING__ || globalThis.__TAURI_INTERNALS__);
     const send = (url, viaProxy) => request(url, {
@@ -16,7 +16,7 @@ async function proxyRequest(context, target, key, body, signal, request) {
         },
         body: JSON.stringify(body),
         ...(query ? { cache: 'no-store', redirect: 'error' } : {}),
-        signal: AbortSignal.any([AbortSignal.timeout(query ? 15000 : 120000), ...signal ? [signal] : []]),
+        signal: AbortSignal.any([AbortSignal.timeout(query ? 15000 : timeoutMs), ...signal ? [signal] : []]),
         credentials: viaProxy ? 'same-origin' : 'omit',
     });
 
@@ -62,14 +62,18 @@ export async function sideCompletion(context, profile, system, data, signal, opt
     };
     let response;
     try {
-        response = await proxyRequest(context, apiEndpoint(profile.endpoint), options.key ?? readKey(profile.id), payload, signal, options.request ?? fetch);
+        response = await proxyRequest(context, apiEndpoint(profile.endpoint), options.key ?? readKey(profile.id), payload, signal, options.request ?? fetch, options.timeoutMs);
     } catch (error) {
         if (signal?.aborted) throw error;
+        if (error.name === 'TimeoutError') throw new Error('副 API 等待超时。请检查模型速度或缩短正文。');
         throw new Error('无法连接副 API，请检查地址、网络和宿主授权。');
     }
     if (!response.ok) throw new Error(`副 API 请求失败（HTTP ${response.status}）。请检查地址、模型、密钥和宿主授权。`);
     const dataOut = await response.json();
     const choice = dataOut?.choices?.[0];
+    if (choice?.finish_reason === 'length' || choice?.finish_reason === 'max_tokens') {
+        throw new Error('副 API 输出达到长度上限，请换用支持更长输出的模型或缩短正文后重试。');
+    }
     const message = choice?.message;
     const content = message?.content ?? choice?.text ?? dataOut?.output_text ?? '';
     let text = typeof content === 'string'
