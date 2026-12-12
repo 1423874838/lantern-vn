@@ -31,12 +31,7 @@ export function actorNamesMatch(left, right) {
 }
 
 export function normalizeSpriteAction(raw) {
-    const value = typeof raw === 'string' ? raw.trim() : '';
-    if (!value) return '双手正常垂下';
-    if (/招手|挥手|举手打招呼|wav(?:e|ing)/i.test(value)) return '招手';
-    if (/抱胸|双手交叉|双臂交叉|交抱|arms?\s*crossed|crossed\s*arms?/i.test(value)) return '抱胸';
-    if (/摸头|摸自己头|摸着头|挠头|按着头|摸头发|撩头发|hand on own head|touching (?:own )?(?:head|hair)|scratching head/i.test(value)) return '摸自己头';
-    return '双手正常垂下';
+    return text(raw, 180);
 }
 
 export function matchFanwork(actor, roster = []) {
@@ -101,19 +96,21 @@ export function replySegments(frames, floor) {
     const beats = frames.filter(frame => frame.message === floor && frame.sourceRole === 'actor');
     const groups = [];
     for (const beat of beats) {
+        const spatial = beat.spatialState || '';
+        const appearance = beat.appearanceState || '';
         const previous = groups.at(-1);
-        if (previous?.segment === beat.segment) {
+        if (previous?.segment === beat.segment && previous.spatialState === spatial && previous.appearanceState === appearance) {
             previous.text += '\n' + beat.text;
             previous.frames.push(beat.id);
         } else groups.push({ id: beat.id, segment: beat.segment, actor: beat.role === 'player' ? '' : beat.actor,
             speaker: beat.speaker, viewerSpeaking: beat.role === 'player', inner: beat.role === 'inner',
-            text: beat.text, frames: [beat.id] });
+            text: beat.text, frames: [beat.id], spatialState: spatial, appearanceState: appearance });
     }
     return groups;
 }
 
 export function visualState(frames, origin, ledger) {
-    const states = { sprite: {}, background: null, cg: [] };
+    const states = { sprite: {}, background: null, cg: [], activeNsfwPosition: '' };
     const indices = new Map(frames.map((frame, index) => [frame.id, index]));
     const limit = indices.get(origin) ?? 0;
     const events = Object.values(ledger || {}).flatMap(job => job.plan
@@ -124,15 +121,29 @@ export function visualState(frames, origin, ledger) {
 }
 
 function applyState(state, item) {
-    if (item.kind === 'sprite') Object.defineProperty(state.sprite, normalizeLabel(item.visual.actor), {
-        value: item.visual, enumerable: true, configurable: true, writable: true,
-    });
-    else if (item.kind === 'background') state.background = item.visual;
-    else state.cg.push(item.signature);
+    if (item.kind === 'sprite') {
+        Object.defineProperty(state.sprite, normalizeLabel(item.visual.actor), {
+            value: item.visual, enumerable: true, configurable: true, writable: true,
+        });
+        state.activeNsfwPosition = '';
+    } else if (item.kind === 'background') {
+        state.background = item.visual;
+        state.activeNsfwPosition = '';
+    } else {
+        state.cg.push(item.signature);
+        state.activeNsfwPosition = item.visual?.nsfwActive ? normalizeLabel(item.visual.position) : '';
+    }
 }
 
 function parseSegmentEffect(row, segment) {
     const effect = {};
+    if (row?.transition === true) effect.transition = true;
+    if (Array.isArray(row?.exit)) {
+        const exits = row.exit.filter(name => typeof name === 'string' && name.trim()).map(name => name.trim().slice(0, 80));
+        if (exits.length) effect.exit = exits;
+    } else if (typeof row?.exit === 'string' && row.exit.trim()) {
+        effect.exit = [row.exit.trim().slice(0, 80)];
+    }
     const fx = normalizeLabel(row?.fx);
     if (FX_TYPES.has(fx)) effect.fx = fx;
     const weather = normalizeLabel(row?.weather);
@@ -141,7 +152,11 @@ function parseSegmentEffect(row, segment) {
     const motion = normalizeLabel(row?.motion);
     if (MOTION_TYPES.has(motion)) effect.motion = { actor: segment.actor || '', type: motion };
     const emote = normalizeLabel(row?.emote);
-    if (EMOTE_TYPES.has(emote)) effect.emote = { actor: segment.actor || '', type: emote };
+    if (EMOTE_TYPES.has(emote)) {
+        const rawCount = Number(row?.emoteCount);
+        const count = Number.isFinite(rawCount) ? Math.max(3, Math.min(15, Math.round(rawCount))) : undefined;
+        effect.emote = { actor: segment.actor || '', type: emote, ...(count ? { count } : {}) };
+    }
     return Object.keys(effect).length ? effect : null;
 }
 
@@ -152,16 +167,33 @@ export function validatePlan(raw, segments, previous, kinds, memory, viewer, { f
     if (segments.some(segment => !rows.has(segment.id))) throw new Error('副 API 漏判了正文段落，请重试或更换模型。');
     const state = structuredClone(previous);
     const plan = [];
-    const spriteCountByActor = new Map();
-    const MAX_SPRITE_DIFFS_PER_ACTOR = 2;
+    let activeCgItem = null;
     for (const segment of segments) {
         const row = rows.get(segment.id);
         if (effectsOut) {
             const effect = parseSegmentEffect(row, segment);
             if (effect) effectsOut[segment.id] = effect;
         }
+        if (row.transition === true) {
+            activeCgItem = null;
+            state.activeNsfwPosition = '';
+            continue;
+        }
+        const cgRow = row.cg;
+        const nsfwActive = Boolean(cgRow?.nsfwActive || (cgRow?.hold && activeCgItem?.visual?.nsfwActive));
+        if (cgRow?.hold === true && cgRow?.needed !== true && activeCgItem) {
+            for (const fid of segment.frames) {
+                if (!activeCgItem.frames.includes(fid)) activeCgItem.frames.push(fid);
+            }
+            continue;
+        }
+        if (cgRow?.needed !== true && cgRow?.hold !== true) {
+            activeCgItem = null;
+            if (!nsfwActive) state.activeNsfwPosition = '';
+        }
         for (const kind of Object.keys(KINDS)) {
             if (!kinds[kind]) continue;
+            if (nsfwActive && kind !== 'cg') continue;
             const result = row[kind];
             if (kind === 'cg' ? result?.needed !== true : result?.changed !== true) continue;
             let visual, prior;
@@ -185,12 +217,6 @@ export function validatePlan(raw, segments, previous, kinds, memory, viewer, { f
                     outfit,
                 };
                 if (!describeVisual(kind, visual)) continue;
-                const actorKey = normalizeLabel(canonicalActor);
-                const usedCount = spriteCountByActor.get(actorKey) || 0;
-                const majorChange = !prior
-                    || normalizeLabel(outfit) !== normalizeLabel(prior.outfit)
-                    || normalizeLabel(appearance) !== normalizeLabel(prior.appearance);
-                if (usedCount >= MAX_SPRITE_DIFFS_PER_ACTOR && !majorChange) continue;
             } else if (kind === 'background') {
                 prior = state.background;
                 const location = text(result.location) || prior?.location || '';
@@ -199,24 +225,39 @@ export function validatePlan(raw, segments, previous, kinds, memory, viewer, { f
                     lighting: text(result.lighting) || (sameLocation ? prior?.lighting : '') || '' };
                 if (!visual.location) continue;
             } else {
-                visual = { location: text(result.location) || state.background?.location || '', moment: text(result.moment, 230) };
-                if (!visual.moment) continue;
+                const position = text(result.position, 120);
+                const moment = text(result.moment, 230);
+                if (!moment && !position) continue;
+                const posKey = normalizeLabel(position);
+                if (nsfwActive && posKey && activeCgItem?.visual?.nsfwActive && normalizeLabel(activeCgItem.visual?.position) === posKey) {
+                    // Same active NSFW position: keep existing CG on screen instead of regenerating.
+                    for (const fid of segment.frames) {
+                        if (!activeCgItem.frames.includes(fid)) activeCgItem.frames.push(fid);
+                    }
+                    continue;
+                }
+                visual = {
+                    location: text(result.location) || state.background?.location || '',
+                    moment: moment || position,
+                    ...(position ? { position } : {}),
+                    ...(nsfwActive ? { nsfwActive: true } : {}),
+                };
             }
-            const signature = kind === 'cg' ? Object.values(visual).map(normalizeLabel).join('|') : visualSignature(kind, visual);
+            const signature = kind === 'cg'
+                ? [visual.location, visual.position || visual.moment, visual.nsfwActive ? 'nsfw' : ''].map(normalizeLabel).join('|')
+                : visualSignature(kind, visual);
             if (prior && visualSignature(kind, prior) === signature || kind === 'cg' && state.cg.includes(signature)) continue;
-            const item = { id: `${segment.id}-${kind}`, frame: segment.id, frames: segment.frames, kind, signature, visual };
+            const item = { id: `${segment.id}-${kind}`, frame: segment.id, frames: [...segment.frames], kind, signature, visual };
             plan.push(item);
-            if (kind === 'sprite') {
-                const actorKey = normalizeLabel(visual.actor);
-                spriteCountByActor.set(actorKey, (spriteCountByActor.get(actorKey) || 0) + 1);
-            }
+            if (kind === 'cg') activeCgItem = item;
+            else if (kind === 'background') activeCgItem = null;
             applyState(state, item);
         }
     }
     return plan;
 }
 
-export async function planReply(completion, segments, state, memory, kinds, signal, { guide, reusable = [], viewer = '', fanworkRoster = [], cardHints = [] } = {}) {
+export async function planReply(completion, segments, state, memory, kinds, signal, { guide, reusable = [], viewer = '', fanworkRoster = [], cardHints = [], worldInfo = null } = {}) {
     const plan = [];
     const effects = {};
     const working = structuredClone(state);
@@ -228,12 +269,16 @@ export async function planReply(completion, segments, state, memory, kinds, sign
             .slice(0, 35).map(({ kind, visual }) => ({ kind, ...visual }));
         const result = await completion(composeDecisionPrompt(guide), {
             allowedKinds: kinds, previous: { ...working, cg: working.cg.slice(-18) }, visualMemory: memory,
+            worldInfo: worldInfo || undefined,
             cardHints: cardHints.slice(0, 8),
             fanworkRoster: fanworkRoster.slice(0, 24),
             viewer: { name: viewer },
             reusableVisuals,
             segments: batch.map(segment => ({ id: segment.id, actor: segment.actor, speaker: segment.speaker,
-                viewerSpeaking: segment.viewerSpeaking, inner: segment.inner, text: segment.text.slice(0, 2200) })),
+                viewerSpeaking: segment.viewerSpeaking, inner: segment.inner,
+                spatialState: segment.spatialState || undefined,
+                appearanceState: segment.appearanceState || undefined,
+                text: segment.text.slice(0, 2200) })),
         }, signal, { maxTokens: 4200 });
         const approved = validatePlan(result, batch, working, kinds, memory, viewer, { fanworkRoster, effectsOut: effects });
         for (const item of approved) applyState(working, item);
@@ -244,8 +289,9 @@ export async function planReply(completion, segments, state, memory, kinds, sign
 }
 
 export async function makeTags(completion, template, item, segment, memory, signal, priorSprite = null, guide, viewer = '', options = {}) {
-    const { fanworkRoster = [], cardHints = [], model = '' } = options;
+    const { fanworkRoster = [], cardHints = [], model = '', worldInfo = null } = options;
     const fanworkMatch = item.kind === 'sprite' ? matchFanwork(item.visual?.actor, fanworkRoster) : null;
+    const nsfwCg = item.kind === 'cg' && Boolean(item.visual?.nsfwActive);
     const raw = await completion(composeTagPrompt(template, guide, item.kind), {
         kind: item.kind,
         targetModel: model || undefined,
@@ -254,8 +300,11 @@ export async function makeTags(completion, template, item, segment, memory, sign
         fanworkRoster: item.kind === 'cg' ? fanworkRoster.slice(0, 24) : undefined,
         cardHints: item.kind !== 'background' ? cardHints.slice(0, 8) : undefined,
         visualMemory: memory,
+        worldInfo: worldInfo || undefined,
         priorSprite,
-        viewer: { name: viewer, camera: item.kind === 'cg' ? 'first-person' : undefined },
+        spatialState: segment.spatialState || undefined,
+        appearanceState: segment.appearanceState || undefined,
+        viewer: { name: viewer, camera: item.kind === 'cg' ? (nsfwCg ? 'third-person-allowed' : 'first-person') : undefined },
         text: segment.text.slice(0, 2800),
     }, signal);
     const parsed = parseJson(raw);
@@ -322,6 +371,10 @@ export function effectiveCues(frames, cursor, ledger) {
     const actor = frames[cursor]?.actor;
     const sprites = new Map();
     const currentEffects = frames[cursor] ? effectMarks.get(frames[cursor].id) : null;
+    const exited = [];
+    const seenPresence = [];
+    const hasSeen = name => seenPresence.some(item => actorNamesMatch(item, name));
+    const isExited = name => exited.some(item => actorNamesMatch(item, name));
     for (let index = cursor; index >= 0; index--) {
         const frame = frames[index];
         const cue = marks.get(frame.id);
@@ -332,13 +385,26 @@ export function effectiveCues(frames, cursor, ledger) {
             weather = eff.weather;
             hasWeather = true;
         }
+        if (eff?.exit?.length) {
+            for (const leaving of eff.exit) {
+                if (!hasSeen(leaving) && !isExited(leaving)) exited.push(leaving);
+            }
+        }
+        if (frame.role === 'actor' && frame.speaker && !hasSeen(frame.speaker) && !isExited(frame.speaker)) {
+            seenPresence.push(frame.speaker);
+        }
         if (cue?.sprite) {
             const key = normalizeLabel(cue.sprite.actor || frame.actor);
-            if (!sprites.has(key)) sprites.set(key, cue.sprite.id);
+            if (!isExited(key)) {
+                if (!hasSeen(key)) seenPresence.push(key);
+                if (!sprites.has(key)) sprites.set(key, cue.sprite.id);
+            }
         }
     }
     return {
         background, sprite: sprites.get(normalizeLabel(actor)), sprites, cg,
+        exited,
+        transition: Boolean(currentEffects?.transition),
         weather: hasWeather ? weather : undefined,
         fx: currentEffects?.fx,
         motion: currentEffects?.motion,
@@ -348,44 +414,82 @@ export function effectiveCues(frames, cursor, ledger) {
 
 export function stageSprites(frames, cursor, room, assets, directed, viewer = '') {
     const frame = frames[cursor];
-    const views = new Map();
+    if (directed?.transition) return [];
+    const exited = directed?.exited || [];
+    const isExited = name => exited.some(item => actorNamesMatch(item, name));
     const active = normalizeLabel(frame?.actor);
     const talking = frame?.role === 'actor' ? normalizeLabel(frame.speaker || frame.actor) : '';
-    const hasMatchedView = actor => Array.from(views.keys()).some(existing => actorNamesMatch(existing, actor));
     const directedSpriteFor = who => {
-        if (!directed.sprites || !who) return undefined;
+        if (!directed?.sprites || !who) return undefined;
         if (directed.sprites.has(who)) return directed.sprites.get(who);
         for (const [key, id] of directed.sprites) {
             if (actorNamesMatch(key, who)) return id;
         }
         return undefined;
     };
-    const pick = asset => {
+
+    // Collect candidates with their most recent spoken/appearance index so that when >3 characters
+    // exist in a scene, the 3 most recently spoken characters remain and the least-recently spoken exits.
+    const candidates = [];
+    const findCandidate = actor => candidates.find(entry => actorNamesMatch(entry.actor, actor));
+    const byId = new Map(assets.map(asset => [asset.id, asset]));
+
+    const register = (asset, recency, spokenAt) => {
         if (!asset || isViewerName(asset.actor, viewer)) return;
         const actor = normalizeLabel(asset.actor) || active;
-        if (!hasMatchedView(actor) && views.size < 3) {
-            views.set(actor, { asset, actor, speaking: Boolean(talking && actorNamesMatch(talking, actor)) });
+        if (!actor || isExited(actor)) return;
+        const existing = findCandidate(actor);
+        if (existing) {
+            if (spokenAt > existing.spokenAt) existing.spokenAt = spokenAt;
+            if (recency > existing.recency) existing.recency = recency;
+            return;
         }
+        candidates.push({
+            asset,
+            actor,
+            speaking: Boolean(talking && actorNamesMatch(talking, actor)),
+            recency,
+            spokenAt,
+        });
     };
-    const considered = [];
-    const wasConsidered = who => considered.some(item => actorNamesMatch(item, who));
-    const byId = new Map(assets.map(asset => [asset.id, asset]));
-    for (let i = cursor; i >= 0 && views.size < 3; i--) {
+
+    const suppressed = [];
+    const isSuppressed = who => suppressed.some(item => actorNamesMatch(item, who));
+
+    for (let i = cursor; i >= 0; i--) {
         const beat = frames[i];
-        const who = normalizeLabel(beat.actor);
+        const who = normalizeLabel(beat.role === 'actor' ? (beat.speaker || beat.actor) : beat.actor);
         const scene = room.scenes?.[beat.id];
-        if (i === cursor && scene?.sprite) pick(byId.get(scene.sprite));
-        if (wasConsidered(who)) continue;
-        if (who) considered.push(who);
-        if (scene?.sprite === null || beat.sprite === null) continue;
+        if (i === cursor && scene?.sprite) register(byId.get(scene.sprite), i, beat.role === 'actor' ? i : -1);
+        if (!who || isExited(who)) continue;
+        if (scene?.sprite === null || beat.sprite === null) {
+            if (!findCandidate(who) && !isSuppressed(who)) suppressed.push(who);
+            continue;
+        }
+        if (isSuppressed(who)) continue;
+        const spokenAt = beat.role === 'actor' ? i : -1;
+        const existing = findCandidate(who);
+        if (existing) {
+            if (spokenAt > existing.spokenAt) existing.spokenAt = spokenAt;
+            continue;
+        }
         const scopedRoom = actorNamesMatch(who, active) ? room : { ...room, sprite: undefined };
-        pick(artworkFor(beat, scopedRoom, assets, { sprite: directedSpriteFor(who) }).sprite);
+        const art = artworkFor(beat, scopedRoom, assets, { sprite: directedSpriteFor(who) }).sprite;
+        if (art) register(art, i, spokenAt);
     }
+
     if (frame?.sprite !== null && room.scenes?.[frame?.id]?.sprite !== null) {
-        for (const [actor, id] of directed.sprites ?? []) {
-            if (!wasConsidered(actor)) pick(byId.get(id));
+        for (const [actor, id] of directed?.sprites ?? []) {
+            if (!isSuppressed(actor) && !isExited(actor) && !findCandidate(actor)) {
+                register(byId.get(id), -1, -1);
+            }
         }
     }
-    if (!frame) pick(byId.get(room.sprite));
-    return Array.from(views.values()).sort((a, b) => a.actor.localeCompare(b.actor));
+    if (!frame) register(byId.get(room.sprite), 0, -1);
+
+    // Keep strictly top 3 by most-recent speaking turn (falling back to appearance recency)
+    candidates.sort((a, b) => (b.spokenAt - a.spokenAt) || (b.recency - a.recency) || a.actor.localeCompare(b.actor));
+    return candidates.slice(0, 3)
+        .sort((a, b) => a.actor.localeCompare(b.actor))
+        .map(({ asset, actor, speaking }) => ({ asset, actor, speaking }));
 }

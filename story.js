@@ -13,16 +13,59 @@ export const MODELS = {
 export const SIZE = IMAGE_SIZES;
 export const DEMO_ACTOR = '林汐';
 
-export const FX_TYPES = new Set(['shake', 'heavy-shake', 'flash', 'red-flash', 'fade', 'sepia', 'mono', 'blur', 'heartbeat']);
+export const FX_TYPES = new Set(['shake', 'heavy-shake', 'flash', 'rapid-flash', 'red-flash', 'fade', 'sepia', 'mono', 'blur', 'heartbeat']);
 export const WEATHER_TYPES = new Set(['rain', 'snow', 'petals', 'fireflies', 'dust']);
 export const MOTION_TYPES = new Set(['jump', 'shake', 'nod', 'shiver', 'lean', 'slump', 'bounce', 'enter-left', 'enter-right']);
 export const EMOTE_TYPES = new Set(['shock', 'heart', 'sweat', 'anger', 'question', 'sparkle', 'music', 'ellipsis']);
 
-const cuePattern = /\[\[(bg|background|sprite|cg|fx|weather|motion|emote)\s*:\s*([^\]\r\n]{1,100})\]\]/gi;
+const cuePattern = /\[\[(bg|background|sprite|cg|fx|weather|motion|emote|exit|transition)\s*:\s*([^\]\r\n]{1,100})\]\]/gi;
 const spokenBlock = /<([\p{L}\p{N}_][\p{L}\p{M}\p{N}_ .·'’\-]{0,63}|\{\{\s*user\s*\}\})\s*>([\s\S]*?)\\?<\/\1\s*>/giu;
 const controls = /<(think|analysis|ta_time|bbs_start|bbs_end|bbi_image|ournotes)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
-const markupNames = new Set(['a', 'b', 'blockquote', 'body', 'code', 'details', 'div', 'em', 'h1', 'h2', 'h3', 'h4', 'i', 'li', 'main',
-    'ol', 'p', 'pre', 'q', 's', 'small', 'span', 'strong', 'sub', 'summary', 'sup', 'table', 'td', 'th', 'tr', 'u', 'ul']);
+const detailsBlockPattern = /<details\b[^>]*>\s*<summary\b[^>]*>([\s\S]*?)<\/summary\s*>([\s\S]*?)(?:<\/details\s*>|(?=<details\b)|$)/gi;
+const stateMarkerPattern = /\[\[__lv_state__(spatial|appearance):(\d+)__\]\]/g;
+
+function cleanStateContent(raw) {
+    return String(raw ?? '')
+        .replace(/<br\s*\/?>/gi, '\n')
+        .replace(/<\/?(?:div|p|li|tr)\b[^>]*>/gi, '\n')
+        .replace(/<[^>]+>/g, '')
+        .replace(/\r\n?/g, '\n')
+        .split('\n')
+        .map(line => line.trim())
+        .filter(Boolean)
+        .join('\n');
+}
+
+function extractDetailsBlocks(input, stateStore) {
+    return input.replace(detailsBlockPattern, (full, summaryRaw, bodyRaw) => {
+        const summary = cleanStateContent(summaryRaw);
+        const isSpatial = /角色空间状态/.test(summary);
+        const isAppearance = /状态与衣着/.test(summary);
+        if (!isSpatial && !isAppearance) {
+            // Only strip closed non-state <details> blocks; if unclosed without </details>, stop at </div> if present.
+            if (/<\/details\s*>$/i.test(full)) return '';
+            const divEnd = full.search(/<\/div\s*>/i);
+            return divEnd >= 0 ? full.slice(divEnd + full.slice(divEnd).indexOf('>') + 1) : '';
+        }
+        let body = bodyRaw;
+        let trailing = '';
+        if (!/<\/details\s*>$/i.test(full)) {
+            // Gracefully handle unclosed <details><summary>...</summary><div>...</div> followed by prose
+            const divMatch = /^\s*<div\b[^>]*>([\s\S]*?)<\/div\s*>([\s\S]*)$/i.exec(bodyRaw);
+            if (divMatch) {
+                body = divMatch[1];
+                trailing = divMatch[2] || '';
+            }
+        }
+        const cleaned = cleanStateContent(body);
+        const kind = isSpatial ? 'spatial' : 'appearance';
+        const idx = stateStore.length;
+        stateStore.push(cleaned);
+        return `\n[[__lv_state__${kind}:${idx}__]]\n${trailing}`;
+    });
+}
+const markupNames = new Set(['a', 'b', 'blockquote', 'body', 'code', 'div', 'em', 'h1', 'h2', 'h3', 'h4', 'i', 'li', 'main',
+    'ol', 'p', 'pre', 'q', 's', 'small', 'span', 'strong', 'sub', 'sup', 'table', 'td', 'th', 'tr', 'u', 'ul']);
 
 export function isViewerName(name, viewer = '') {
     const target = normalizeLabel(name);
@@ -30,9 +73,12 @@ export function isViewerName(name, viewer = '') {
         || ['user', 'player', 'viewer', '玩家', '用户', '我', '你'].includes(target)));
 }
 
-function sourceText(input) {
+function sourceText(input, stateStore = null) {
     const groups = Array.from(input.matchAll(/<ta_zh(?:\s[^>]*)?>([\s\S]*?)<\/ta_zh\s*>/gi), match => match[1]);
-    return (groups.length ? groups.join('\n') : input).replace(controls, '');
+    let raw = (groups.length ? groups.join('\n') : input).replace(controls, '');
+    if (stateStore) raw = extractDetailsBlocks(raw, stateStore);
+    else raw = raw.replace(detailsBlockPattern, '');
+    return raw;
 }
 
 function clearFormatting(segment) {
@@ -123,13 +169,16 @@ export function buildStory(messages, otherActors = [], viewer = '') {
     let spriteActor = '';
     let weather = null;
     let screenFilter = null;
+    let spatialState = '';
+    let appearanceState = '';
     for (const [message, source] of messages.entries()) {
         if (!source || source.is_system || typeof source.mes !== 'string') continue;
         const key = messageKey(source);
         const occurrence = repeats.get(key) || 0;
         repeats.set(key, occurrence + 1);
         const role = source.is_user ? 'player' : 'actor';
-        const text = sourceText(source.mes);
+        const stateStore = [];
+        const text = sourceText(source.mes, stateStore);
         let part = 0;
         let segmentOffset = 0;
         let end = 0;
@@ -137,6 +186,8 @@ export function buildStory(messages, otherActors = [], viewer = '') {
         let pendingFx = null;
         let pendingMotion = null;
         let pendingEmote = null;
+        let pendingExit = null;
+        let pendingTransition = false;
         let hasVisualCue = false;
         function push(segment) {
             for (const block of dialogueBlocks(clearFormatting(segment))) {
@@ -158,21 +209,33 @@ export function buildStory(messages, otherActors = [], viewer = '') {
                         background, sprite, cg,
                         weather, screenFilter,
                         fx: pendingFx, motion: pendingMotion, emote: pendingEmote,
+                        exit: pendingExit, transition: pendingTransition,
+                        spatialState, appearanceState,
                     });
                     pendingFx = null;
                     pendingMotion = null;
                     pendingEmote = null;
+                    pendingExit = null;
+                    pendingTransition = false;
                 }
                 if (beats.length) segmentOffset += beats.at(-1).segment + 1;
             }
         }
-        for (const match of text.matchAll(cuePattern)) {
+        const combinedPattern = new RegExp(`${stateMarkerPattern.source}|${cuePattern.source}`, 'gi');
+        for (const match of text.matchAll(combinedPattern)) {
             push(text.slice(end, match.index));
             end = match.index + match[0].length;
+            if (match[1]) {
+                const stateKind = match[1].toLowerCase();
+                const stateVal = stateStore[Number(match[2])] ?? '';
+                if (stateKind === 'spatial') spatialState = stateVal;
+                else if (stateKind === 'appearance') appearanceState = stateVal;
+                continue;
+            }
             if (role !== 'actor') continue;
             hasVisualCue = true;
-            const kind = match[1].toLowerCase();
-            const value = match[2].trim();
+            const kind = match[3].toLowerCase();
+            const value = match[4].trim();
             const norm = normalizeLabel(value);
             const clear = ['none', 'off', '无', 'clear'].includes(norm);
             const cue = clear ? null : value;
@@ -193,6 +256,8 @@ export function buildStory(messages, otherActors = [], viewer = '') {
                 }
             } else if (kind === 'motion') pendingMotion = clear ? null : parseTargetedCue(value, MOTION_TYPES);
             else if (kind === 'emote') pendingEmote = clear ? null : parseTargetedCue(value, EMOTE_TYPES);
+            else if (kind === 'exit') pendingExit = clear ? null : value;
+            else if (kind === 'transition') pendingTransition = !clear && !['false', '0'].includes(norm);
         }
         push(text.slice(end));
         if (!part && hasVisualCue) push('（场景切换）');
@@ -231,11 +296,12 @@ export function buildImageRequest(values, settings = {}) {
     if (!prompt?.trim()) throw new Error('请填写画面提示词。');
     // Only V5 standing sprites request transparent alpha; CG and backgrounds are always opaque full scenes.
     const transparent = kind === 'sprite' && model.startsWith('nai-diffusion-5-');
+    const nsfwCg = kind === 'cg' && Boolean(values.nsfwActive);
     const hints = {
-        sprite: ['solo, standing, facing viewer, straight-on, visual novel character sprite',
+        sprite: ['solo, visual novel character sprite',
             transparent ? 'transparent background, has alpha, no floor, no cast shadow' : 'simple background'],
         background: ['no humans, scenery, location, detailed background, wide shot, eye-level, visual novel background'],
-        cg: ['visual novel cg, pov, first-person perspective'],
+        cg: nsfwCg ? ['visual novel cg'] : ['visual novel cg, pov, first-person perspective'],
     };
     const [width, height] = settings.sizes?.[kind] ?? SIZE[kind];
     if (![width, height].every(n => Number.isInteger(n) && n >= 64 && n <= 2048 && n % 64 === 0) || width * height > 3145728) {
@@ -250,9 +316,11 @@ export function buildImageRequest(values, settings = {}) {
     const positiveJoined = [...base, kind !== 'background' && appearance?.trim(), prompt.trim(), !hasQuality && qualityTail].filter(Boolean).join(', ');
     const negativeJoined = [
         settings.negative?.trim() ?? 'lowres, artistic error, film grain, scan artifacts, worst quality, bad quality, jpeg artifacts, very displeasing, chromatic aberration, multiple views, logo, text, watermark, signature, speech bubble, comic, 4koma',
-        kind === 'sprite' && 'from behind, back, profile, side view, turning away, sitting, lying, walking, holding bag, scenery, detailed background, floor, cast shadow',
+        kind === 'sprite' && 'scenery, detailed background, floor, cast shadow, multiple views, duplicate figures',
         kind === 'background' && 'person, people, character, silhouette, crowd, 1girl, 1boy, portrait, blurry, depth of field, bokeh',
-        kind === 'cg' && 'transparent background, simple background, white background, third-person view, over-the-shoulder shot, reflection of the viewpoint character, 2koma, 4koma, multi-panel',
+        kind === 'cg' && (nsfwCg
+            ? 'transparent background, simple background, white background, 2koma, 4koma, multi-panel'
+            : 'transparent background, simple background, white background, third-person view, over-the-shoulder shot, reflection of the viewpoint character, 2koma, 4koma, multi-panel'),
         negative?.trim(),
     ].filter(Boolean).join(', ');
     return {

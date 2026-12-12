@@ -4,7 +4,7 @@ import { actorNamesMatch, actorSpriteSeed, bookAt, describeVisual, effectiveCues
 import { filterText, modelForKind } from './preferences.js';
 import { isV5 } from './providers.js';
 import { showSettings } from './settings-ui.js';
-import { AmbientCanvas, EMOTE_GLYPHS, inferBeatEffects, inferWeather } from './effects.js';
+import { AmbientCanvas, EMOTE_GLYPHS, emoteCountForIntensity, inferBeatEffects, inferWeather, isTransitionNarration } from './effects.js';
 
 const markup = `
 <div class="lv-app">
@@ -26,6 +26,7 @@ const markup = `
         <img class="lv-background" data-ui="background" alt="" hidden>
         <div class="lv-light"></div>
         <div class="lv-cast" data-ui="cast" aria-hidden="true"></div>
+        <img class="lv-cg lv-cg-prev" data-ui="cgPrev" alt="" hidden>
         <img class="lv-cg" data-ui="cg" alt="" hidden>
         <canvas class="lv-particles" data-ui="particles" aria-hidden="true" hidden></canvas>
         <div class="lv-vignette"></div>
@@ -36,7 +37,7 @@ const markup = `
             <section class="lv-dialogue" data-ui="dialogue" aria-label="当前台词">
                 <span class="lv-speaker" data-ui="speaker"></span>
                 <div class="lv-line" data-ui="line" aria-live="polite"></div>
-                <button type="button" class="lv-arrow" data-action="next" data-ui="arrow" title="下一句（Space）" aria-label="下一句">⌄</button>
+                <span class="lv-arrow" data-ui="arrow" aria-hidden="true">⌄</span>
             </section>
         </div>
     </main>
@@ -145,6 +146,8 @@ class Theater {
         document.body.append(this.dialog);
         this.ui = Object.fromEntries(Array.from(this.dialog.querySelectorAll('[data-ui]'), node => [node.dataset.ui, node]));
         this.demo = false;
+        this.showDirectionStates = false;
+        this.cgFadeTimer = 0;
         this.previewChat = [...demoChat];
         this.frames = [];
         this.cursor = 0;
@@ -434,10 +437,11 @@ class Theater {
                 this.announce(`正在判定 ${segments.length} 段正文的演出变化…`);
                 const previous = visualState(this.frames, origin, session.room.direction);
                 const memory = bookAt(floor, settings.useBook);
+                const worldInfo = await this.host.readWorldbooks(settings.worldbooks, segments.map(s => s.text));
                 const reusable = reuseCatalog(this.host.library(), session.room.direction);
                 const plan = await planReply(complete, segments, previous, memory, settings.kinds, signal, {
                     guide: settings.directorGuide, reusable, viewer,
-                    fanworkRoster: settings.fanworkRoster, cardHints,
+                    fanworkRoster: settings.fanworkRoster, cardHints, worldInfo,
                 });
                 const effects = plan.effects && Object.keys(plan.effects).length ? plan.effects : undefined;
                 job = { plan: plan.map(item => ({ ...item, assetId: crypto.randomUUID() })), effects, done: {}, reused: [], tags: {}, complete: plan.length === 0 };
@@ -448,6 +452,7 @@ class Theater {
                 return;
             }
             const memory = bookAt(floor, settings.useBook);
+            const worldInfo = await this.host.readWorldbooks(settings.worldbooks, segments.map(s => s.text));
             for (const [i, item] of job.plan.entries()) {
                 if (this.discardedJobs.has(jobKey)) throw new DOMException('Aborted', 'AbortError');
                 signal.throwIfAborted();
@@ -476,7 +481,7 @@ class Theater {
                     if (!job.tags[item.id]) {
                         const priorSprite = prior ? { appearance: prior.appearance?.slice(0, 1000), tags: prior.prompt?.slice(0, 1500) } : null;
                         const tags = await makeTags(complete, settings.templates[kind], item, segment, memory, signal, priorSprite, settings.tagGuide, viewer, {
-                            fanworkRoster: settings.fanworkRoster, cardHints, model,
+                            fanworkRoster: settings.fanworkRoster, cardHints, model, worldInfo,
                         });
                         const lockedSeed = kind === 'sprite'
                             ? (actorSpriteSeed(item.visual.actor, this.session()?.room ?? {}, this.host.library()) ?? prior?.seed ?? crypto.getRandomValues(new Uint32Array(1))[0])
@@ -486,7 +491,7 @@ class Theater {
                     }
                     const tags = job.tags[item.id];
                     const label = (item.visual.moment || item.visual.location || [item.visual.actor, item.visual.expression || item.visual.action || item.visual.outfit].join(' · ')).slice(0, 64);
-                    const recipe = { kind, label, actor: item.visual.actor || '', prompt: tags.positive, negative: tags.negative, seed: tags.seed, model };
+                    const recipe = { kind, label, actor: item.visual.actor || '', prompt: tags.positive, negative: tags.negative, seed: tags.seed, model, ...(item.visual.nsfwActive ? { nsfwActive: true } : {}) };
                     const payload = buildImageRequest(recipe, settings.novel);
                     const image = await this.host.generate(payload, signal);
                     signal.throwIfAborted();
@@ -562,12 +567,66 @@ class Theater {
     }
 
     paintCg(asset) {
-        const node = this.ui.cg;
-        const changed = showImage(node, asset);
-        if (changed && asset && this.settings.stageEffects) {
-            node.classList.remove('lv-cg-enter');
-            void node.offsetWidth;
-            node.classList.add('lv-cg-enter');
+        const curr = this.ui.cg;
+        const prev = this.ui.cgPrev;
+        const nextUrl = asset?.url || '';
+        const oldUrl = curr.getAttribute('src') || '';
+        if (!nextUrl) {
+            curr.hidden = true;
+            curr.removeAttribute('src');
+            curr.classList.remove('lv-cg-enter');
+            if (oldUrl && this.settings.stageEffects && prev) {
+                clearTimeout(this.cgFadeTimer);
+                prev.classList.remove('lv-cg-leave');
+                prev.src = oldUrl;
+                prev.hidden = false;
+                void prev.offsetWidth;
+                prev.classList.add('lv-cg-leave');
+                this.cgFadeTimer = setTimeout(() => {
+                    prev.hidden = true;
+                    prev.removeAttribute('src');
+                    prev.classList.remove('lv-cg-leave');
+                }, 460);
+            } else if (prev) {
+                clearTimeout(this.cgFadeTimer);
+                prev.hidden = true;
+                prev.removeAttribute('src');
+                prev.classList.remove('lv-cg-leave');
+            }
+            return;
+        }
+        if (oldUrl === nextUrl) {
+            curr.hidden = false;
+            return;
+        }
+        clearTimeout(this.cgFadeTimer);
+        if (this.settings.stageEffects) {
+            if (oldUrl && prev) {
+                prev.classList.remove('lv-cg-leave');
+                prev.src = oldUrl;
+                prev.hidden = false;
+                this.cgFadeTimer = setTimeout(() => {
+                    prev.hidden = true;
+                    prev.removeAttribute('src');
+                }, 660);
+            } else if (prev) {
+                prev.hidden = true;
+                prev.removeAttribute('src');
+                prev.classList.remove('lv-cg-leave');
+            }
+            curr.classList.remove('lv-cg-enter');
+            curr.src = nextUrl;
+            curr.hidden = false;
+            void curr.offsetWidth;
+            curr.classList.add('lv-cg-enter');
+        } else {
+            if (prev) {
+                prev.hidden = true;
+                prev.removeAttribute('src');
+                prev.classList.remove('lv-cg-leave');
+            }
+            curr.src = nextUrl;
+            curr.hidden = false;
         }
     }
 
@@ -575,14 +634,14 @@ class Theater {
         const stage = this.ui.stage;
         const overlay = this.ui.fxOverlay;
         stage.classList.remove('lv-fx-shake', 'lv-fx-heavy-shake', 'lv-fx-heartbeat');
-        overlay.classList.remove('lv-fx-flash', 'lv-fx-red-flash', 'lv-fx-fade');
+        overlay.classList.remove('lv-fx-flash', 'lv-fx-rapid-flash', 'lv-fx-red-flash', 'lv-fx-fade');
         clearTimeout(this.fxTimer);
         if (!fx || !this.settings.stageEffects) return;
         void stage.offsetWidth;
         if (fx === 'shake' || fx === 'heavy-shake' || fx === 'heartbeat') {
             stage.classList.add(`lv-fx-${fx}`);
             this.fxTimer = setTimeout(() => stage.classList.remove(`lv-fx-${fx}`), 680);
-        } else if (fx === 'flash' || fx === 'red-flash' || fx === 'fade') {
+        } else if (fx === 'flash' || fx === 'rapid-flash' || fx === 'red-flash' || fx === 'fade') {
             overlay.classList.add(`lv-fx-${fx}`);
             this.fxTimer = setTimeout(() => overlay.classList.remove(`lv-fx-${fx}`), 760);
         }
@@ -594,20 +653,23 @@ class Theater {
         const assets = this.library();
         const room = session?.room ?? {};
         const directed = effectiveCues(this.frames, this.cursor, room.direction);
-        const art = artworkFor(frame, room, assets, directed);
+        const isTransition = Boolean(directed.transition || (this.settings.autoInferEffects && isTransitionNarration(frame)));
+        const art = isTransition ? { sprite: null, background: null, cg: null } : artworkFor(frame, room, assets, directed);
         if (this.hiddenCg === frame?.id) art.cg = null;
         const shown = art.cg || art.background;
         const frameChanged = frame?.id !== this.lastPaintedFrameId;
         this.lastPaintedFrameId = frame?.id ?? null;
 
+        this.ui.stage.dataset.hasCg = String(Boolean(art.cg));
         this.paintBackground(art.background);
-        this.ui.cast.hidden = !!art.cg;
+        this.ui.cast.dataset.hiddenByCg = String(Boolean(art.cg));
         const inferred = frameChanged && this.settings.autoInferEffects ? inferBeatEffects(frame) : {};
         const activeMotion = frameChanged ? (frame?.motion || directed.motion || inferred.motion || null) : null;
         const activeEmote = frameChanged ? (frame?.emote || directed.emote || inferred.emote || null) : null;
         const activeFx = frameChanged ? (frame?.fx || directed.fx || inferred.fx || null) : null;
 
-        this.paintSprites(stageSprites(this.frames, this.cursor, room, assets, directed, session?.viewer), activeMotion, activeEmote);
+        const views = isTransition ? [] : stageSprites(this.frames, this.cursor, room, assets, directed, session?.viewer);
+        this.paintSprites(views, activeMotion, activeEmote);
         this.paintCg(art.cg);
 
         const screenFilter = frame?.screenFilter || null;
@@ -655,7 +717,7 @@ class Theater {
         const labelText = value => String(value || '').replace(/[\r\n\[\]]/g, ' ').slice(0, 64);
         const labels = assets.slice(0, 30).map(asset => `${asset.kind === 'background' ? 'bg' : asset.kind}: ${asset.actor ? labelText(asset.actor) + '/' : ''}${labelText(asset.label)}`);
         this.host.setPerformancePrompt(!this.demo && session?.room.cues && labels.length
-            ? `你正在为视觉小说编写剧情。仅在画面或演出需要变化时，把标记放在相应句子之前：[[sprite:角色名/素材名]]、[[bg:素材名]]、[[cg:素材名]]；也可按需使用演出标记 [[fx:shake/flash/red-flash/fade/sepia/none]]、[[weather:rain/snow/petals/fireflies/dust/none]]、[[motion:jump/shake/nod/shiver/lean/slump]]、[[emote:shock/heart/sweat/anger/question/sparkle/music/ellipsis]]。素材名请从下列已有素材中选，标签可省略。仍正常输出剧情正文，不要解释标记。\n${labels.join('\n')}` : '');
+            ? `你正在为视觉小说编写剧情。仅在画面或演出需要变化时，把标记放在相应句子之前：[[sprite:角色名/素材名]]、[[bg:素材名]]、[[cg:素材名]]；也可按需使用演出标记 [[fx:shake/heavy-shake/flash/rapid-flash/red-flash/fade/sepia/none]]、[[weather:rain/snow/petals/fireflies/dust/none]]、[[motion:jump/shake/nod/shiver/lean/slump]]、[[emote:shock/heart/sweat/anger/question/sparkle/music/ellipsis]]。素材名请从下列已有素材中选，标签可省略。仍正常输出剧情正文，不要解释标记。\n${labels.join('\n')}` : '');
         if (this.auto && !this.typing) this.queueAuto();
     }
 
@@ -702,14 +764,60 @@ class Theater {
         this.typing = { full: fullText, timer: setTimeout(step, speed) };
     }
 
+    spawnEmoteBurst(container, glyph, totalCount = 5) {
+        if (!container || !glyph) return;
+        const count = Math.max(3, Math.min(15, Number(totalCount) || 5));
+        if (container._burstTimer) clearInterval(container._burstTimer);
+        if (container._clearTimer) clearTimeout(container._clearTimer);
+        container.replaceChildren();
+        container.hidden = false;
+        let emitted = 0;
+        const emitOne = () => {
+            emitted += 1;
+            while (container.children.length >= 5) {
+                container.firstElementChild?.remove();
+            }
+            const item = element('span', 'lv-emote-glyph', glyph.symbol);
+            item.dataset.tone = glyph.tone;
+            const dx = Math.round((Math.random() - 0.5) * 86);
+            const dy = Math.round((Math.random() - 0.5) * 44);
+            const rot = Math.round((Math.random() - 0.5) * 26);
+            item.style.setProperty('--lv-ex', `${dx}px`);
+            item.style.setProperty('--lv-ey', `${dy}px`);
+            item.style.setProperty('--lv-erot', `${rot}deg`);
+            container.append(item);
+            setTimeout(() => item.remove(), 560);
+            if (emitted >= count) {
+                clearInterval(container._burstTimer);
+                container._burstTimer = null;
+                container._clearTimer = setTimeout(() => {
+                    if (!container.children.length) container.hidden = true;
+                }, 600);
+            }
+        };
+        emitOne();
+        if (count > 1) {
+            container._burstTimer = setInterval(emitOne, 95);
+        }
+    }
+
     paintSprites(views, motion = null, emote = null) {
+        let someoneLeft = false;
         for (const [actor, slot] of this.spriteNodes) {
             if (!views.some(view => view.actor === actor)) {
-                slot.remove();
+                someoneLeft = true;
                 this.spriteNodes.delete(actor);
+                if (this.settings.stageEffects) {
+                    slot.dataset.leaving = 'true';
+                    clearTimeout(slot._leaveTimer);
+                    slot._leaveTimer = setTimeout(() => slot.remove(), 400);
+                } else {
+                    slot.remove();
+                }
             }
         }
-        const slots = views.length === 3 ? [27, 50, 73] : views.length === 2 ? [34, 66] : [50];
+        // Equal horizontal spacing: 1 -> 50%, 2 -> 33.33%/66.67%, 3 -> 25%/50%/75%
+        const slots = views.length === 3 ? [25, 50, 75] : views.length === 2 ? [33.33, 66.67] : [50];
         this.ui.cast.dataset.count = String(views.length);
         const motionTarget = motion ? normalizeLabel(motion.actor) : '';
         const emoteTarget = emote ? normalizeLabel(emote.actor) : '';
@@ -724,19 +832,33 @@ class Theater {
                 img.alt = '';
                 img.dataset.ui = 'sprite';
                 img.addEventListener('error', () => { img.hidden = true; });
-                const badge = element('span', 'lv-emote');
-                badge.hidden = true;
-                slot.append(img, badge);
+                const burst = element('div', 'lv-emote-burst');
+                burst.hidden = true;
+                slot.append(img, burst);
                 this.spriteNodes.set(view.actor, slot);
                 this.ui.cast.append(slot);
             }
             const img = slot.querySelector('.lv-sprite');
-            const badge = slot.querySelector('.lv-emote');
+            const burst = slot.querySelector('.lv-emote-burst');
             slot.dataset.speaking = String(view.speaking);
             slot.dataset.breathe = String(Boolean(this.settings.stageEffects && (view.speaking || views.length === 1)));
             slot.style.setProperty('--lv-sprite-x', `${slots[i]}%`);
+            const prevUrl = img.getAttribute('src') || '';
             const swapped = showImage(img, view.asset);
-            if (this.settings.stageEffects && (isNew || swapped)) {
+            if (this.settings.stageEffects && isNew) {
+                slot.classList.remove('lv-sprite-enter', 'lv-sprite-enter-delayed');
+                void slot.offsetWidth;
+                slot.classList.add(someoneLeft ? 'lv-sprite-enter-delayed' : 'lv-sprite-enter');
+                clearTimeout(slot._enterTimer);
+                slot._enterTimer = setTimeout(() => slot.classList.remove('lv-sprite-enter', 'lv-sprite-enter-delayed'), 620);
+            } else if (this.settings.stageEffects && swapped) {
+                if (prevUrl && view.asset?.url && prevUrl !== view.asset.url) {
+                    const ghost = element('img', 'lv-sprite lv-sprite-ghost');
+                    ghost.alt = '';
+                    ghost.src = prevUrl;
+                    slot.insertBefore(ghost, img);
+                    setTimeout(() => ghost.remove(), 380);
+                }
                 img.classList.remove('lv-sprite-fade');
                 void img.offsetWidth;
                 img.classList.add('lv-sprite-fade');
@@ -752,14 +874,8 @@ class Theater {
             const shouldEmote = emote && this.settings.stageEffects && (emoteTarget ? actorNamesMatch(emoteTarget, view.actor) : view.speaking || views.length === 1);
             if (shouldEmote && EMOTE_GLYPHS[emote.type]) {
                 const glyph = EMOTE_GLYPHS[emote.type];
-                badge.textContent = glyph.symbol;
-                badge.dataset.tone = glyph.tone;
-                badge.hidden = false;
-                badge.classList.remove('lv-emote-pop');
-                void badge.offsetWidth;
-                badge.classList.add('lv-emote-pop');
-                clearTimeout(slot._emoteTimer);
-                slot._emoteTimer = setTimeout(() => { badge.hidden = true; badge.classList.remove('lv-emote-pop'); }, 1850);
+                const count = emote.count || emoteCountForIntensity(emote.intensity, this.frame()?.text || '');
+                this.spawnEmoteBurst(burst, glyph, count);
             }
         }
     }
@@ -966,7 +1082,12 @@ class Theater {
         runBtn.disabled = this.demo || !session || !segments.length || Boolean(this.directionRequest || this.imageRequest || this.host.busy);
         const cancelBtn = button('取消当前编排', () => void this.cancelDirection({ floor }));
         cancelBtn.disabled = this.demo || !session || (!this.directionRequest && !job);
-        bar.append(runBtn, cancelBtn);
+        const stateToggleBtn = button(this.showDirectionStates ? '隐藏角色状态' : '显示角色状态', () => {
+            this.showDirectionStates = !this.showDirectionStates;
+            this.renderDirection();
+        });
+        stateToggleBtn.setAttribute('aria-pressed', String(this.showDirectionStates));
+        bar.append(runBtn, cancelBtn, stateToggleBtn);
 
         if (!session || !segments.length) {
             pane.replaceChildren(bar, element('p', 'lv-empty', this.demo ? '演示模式内置固定剧本，切回真实聊天后可查看正则正文与副 API 编排结果。' : '当前聊天还没有可编排的角色回复。'));
@@ -1013,10 +1134,10 @@ class Theater {
                 if (v.mood) parts.push(`氛围：${v.mood}`);
                 if (v.layout) parts.push(`构图：${v.layout}`);
             } else {
+                if (v.position) parts.push(`体位/姿势：${v.position}`);
                 if (v.moment) parts.push(`瞬间：${v.moment}`);
-                if (v.characters) parts.push(`角色：${v.characters}`);
-                if (v.setting) parts.push(`场景：${v.setting}`);
-                if (v.mood) parts.push(`氛围：${v.mood}`);
+                if (v.location) parts.push(`场景：${v.location}`);
+                if (v.nsfwActive) parts.push('模式：NSFW 全 CG');
             }
             return parts.join(' ｜ ') || '（无详细视觉描述）';
         };
@@ -1035,6 +1156,9 @@ class Theater {
             const isCurrent = Boolean(activeFrameId && segment.frames.includes(activeFrameId));
             card.dataset.current = String(isCurrent);
             const items = plan.filter(item => item.frame === segment.id);
+            const heldCg = !items.some(item => item.kind === 'cg')
+                ? plan.find(item => item.kind === 'cg' && item.frame !== segment.id && item.frames?.includes(segment.id))
+                : null;
             const effect = job?.effects?.[segment.id];
             if (items.length || effect) card.dataset.triggered = 'true';
 
@@ -1053,9 +1177,18 @@ class Theater {
             const textNode = element('div', 'lv-dir-text', segment.text);
             const cues = element('div', 'lv-dir-cues');
 
-            if (!items.length && !effect) {
+            if (!items.length && !heldCg && !effect) {
                 cues.append(element('span', 'lv-dir-none', job ? '本段未触发立绘、场景或 CG 生成' : '尚未编排'));
             } else {
+                if (heldCg) {
+                    const holdRow = element('div', 'lv-dir-cue');
+                    const holdTop = element('div', 'lv-dir-cue-top');
+                    const holdBadge = element('span', 'lv-dir-badge', '延续当前 CG');
+                    holdBadge.dataset.kind = 'cg';
+                    holdTop.append(holdBadge, element('span', 'lv-dir-status', heldCg.visual?.nsfwActive ? '体位未变，保持画面' : '延续当前剧情 CG'));
+                    holdRow.append(holdTop, element('p', 'lv-dir-desc', describeCue(heldCg)));
+                    cues.append(holdRow);
+                }
                 for (const item of items) {
                     const row = element('div', 'lv-dir-cue');
                     const top = element('div', 'lv-dir-cue-top');
@@ -1067,11 +1200,16 @@ class Theater {
                     top.append(badge, stateNode);
                     const assetId = job?.done?.[item.id];
                     const linked = assetId ? assets.find(asset => asset.id === assetId) : null;
+                    if (!this.demo && jobKey) {
+                        const regenTagBtn = button('重新生成 Tag', () => void this.regenerateTagsForItem(jobKey, item, floor));
+                        regenTagBtn.disabled = Boolean(this.imageRequest || this.directionRequest || this.saving || this.suggesting);
+                        top.append(regenTagBtn);
+                    }
                     if (linked) {
                         top.append(element('span', 'lv-dir-asset', `素材：${linked.label}`));
                         if (linked.recipe && !this.demo) {
                             const redrawBtn = button('重绘', () => void this.redrawAsset(linked));
-                            redrawBtn.disabled = Boolean(this.imageRequest || this.directionRequest || this.saving);
+                            redrawBtn.disabled = Boolean(this.imageRequest || this.directionRequest || this.saving || this.suggesting);
                             top.append(redrawBtn);
                         }
                     }
@@ -1106,7 +1244,23 @@ ${tag.negative || ''}`),
                 }
             }
 
-            card.append(segHead, textNode, cues);
+            if (this.showDirectionStates) {
+                const statesBox = element('div', 'lv-dir-states');
+                const spatialBox = element('div', 'lv-dir-state-block');
+                spatialBox.append(
+                    element('span', 'lv-dir-state-label', '角色空间状态（动作）'),
+                    element('pre', 'lv-dir-state-body', segment.spatialState || '（无）'),
+                );
+                const appearBox = element('div', 'lv-dir-state-block');
+                appearBox.append(
+                    element('span', 'lv-dir-state-label', '状态与衣着（外貌）'),
+                    element('pre', 'lv-dir-state-body', segment.appearanceState || '（无）'),
+                );
+                statesBox.append(spatialBox, appearBox);
+                card.append(segHead, statesBox, textNode, cues);
+            } else {
+                card.append(segHead, textNode, cues);
+            }
             list.append(card);
         }
 
@@ -1185,10 +1339,16 @@ ${tag.negative || ''}`),
             if (asset.recipe) {
                 if (!this.demo) {
                     const redraw = button('按最新设置重绘', () => void this.redrawAsset(asset));
-                    redraw.disabled = Boolean(this.imageRequest || this.directionRequest || this.saving);
+                    redraw.disabled = Boolean(this.imageRequest || this.directionRequest || this.saving || this.suggesting);
                     bar.append(redraw);
                 }
                 bar.append(button('复用参数', () => this.reuse(asset)));
+            }
+            if (!this.demo) {
+                const del = button('删除', () => void this.deleteLibraryAsset(asset));
+                del.className = 'lv-danger';
+                del.disabled = Boolean(this.imageRequest || this.directionRequest || this.saving);
+                bar.append(del);
             }
             tile.append(art, detail, bar);
             return tile;
@@ -1337,11 +1497,12 @@ ${tag.negative || ''}`),
             const cardHints = session?.cardHints || [];
             const complete = (...args) => this.host.complete(profile, ...args);
             const memory = bookAt(frame.message, this.settings.useBook);
+            const worldInfo = await this.host.readWorldbooks(this.settings.worldbooks, [segment.text]);
             const previous = visualState(this.frames, segment.id, session?.room.direction);
             const reusable = reuseCatalog(this.library(), session?.room.direction);
             const plan = await planReply(complete, [segment], previous, memory, { [kind]: true }, undefined, {
                 guide: this.settings.directorGuide, reusable, viewer,
-                fanworkRoster: this.settings.fanworkRoster, cardHints,
+                fanworkRoster: this.settings.fanworkRoster, cardHints, worldInfo,
             });
             if (!plan.length) { this.announce('这一段没有需要生成的同类画面。'); return; }
             const reused = this.library().find(asset => asset.id === reusableAsset(plan[0], reusable));
@@ -1353,7 +1514,7 @@ ${tag.negative || ''}`),
                 return;
             }
             const tags = await makeTags(complete, this.settings.templates[kind], plan[0], segment, memory, undefined, null, this.settings.tagGuide, viewer, {
-                fanworkRoster: this.settings.fanworkRoster, cardHints, model: form.model.value,
+                fanworkRoster: this.settings.fanworkRoster, cardHints, model: form.model.value, worldInfo,
             });
             if (this.keyId === key && form.kind.value === kind && form.prompt.value === original) {
                 form.prompt.value = tags.positive;
@@ -1426,6 +1587,87 @@ ${tag.negative || ''}`),
     }
 
 
+
+    async regenerateTagsForItem(jobKey, item, floor) {
+        if (this.demo || !this.host.ready || this.directionRequest || this.imageRequest || this.suggesting || this.saving) {
+            this.announce('请等待当前任务完成后再重新生成 Tag。');
+            return;
+        }
+        const session = this.session();
+        if (!session) return;
+        let profile;
+        try { profile = this.activeProfile(); }
+        catch (error) { this.announce(error.message); return; }
+        const segments = replySegments(this.frames, floor);
+        const segment = segments.find(s => s.id === item.frame);
+        if (!segment) { this.announce('找不到对应的正文段落。'); return; }
+        this.suggesting = true;
+        if (this.drawer === 'direction') this.renderDirection();
+        const kind = item.kind;
+        const model = modelForKind(this.settings.novel, kind);
+        this.announce(`正在按最新设置重新生成${KINDS[kind]} Tag…`);
+        try {
+            const complete = (...args) => this.host.complete(profile, ...args);
+            const memory = bookAt(floor, this.settings.useBook);
+            const worldInfo = await this.host.readWorldbooks(this.settings.worldbooks, [segment.text]);
+            const priorId = kind === 'sprite' ? previousSpriteId(this.frames, item, session.room ?? {}) : null;
+            const prior = this.host.library().find(asset => asset.id === priorId)?.recipe;
+            const priorSprite = prior ? { appearance: prior.appearance?.slice(0, 1000), tags: prior.prompt?.slice(0, 1500) } : null;
+            const tags = await makeTags(complete, this.settings.templates[kind], item, segment, memory, undefined, priorSprite, this.settings.tagGuide, session.viewer || '', {
+                fanworkRoster: this.settings.fanworkRoster, cardHints: session.cardHints || [], model, worldInfo,
+            });
+            let linkedAssetId = null;
+            await this.mutateRoom(room => {
+                const job = room.direction?.[jobKey];
+                if (!job) return;
+                job.tags ||= {};
+                const oldSeed = job.tags[item.id]?.seed;
+                const lockedSeed = kind === 'sprite'
+                    ? (actorSpriteSeed(item.visual?.actor, room, this.host.library()) ?? oldSeed ?? crypto.getRandomValues(new Uint32Array(1))[0])
+                    : (oldSeed ?? crypto.getRandomValues(new Uint32Array(1))[0]);
+                job.tags[item.id] = { ...tags, seed: lockedSeed };
+                linkedAssetId = job.done?.[item.id] || null;
+            });
+            if (linkedAssetId) {
+                const existing = this.host.library().find(a => a.id === linkedAssetId);
+                if (existing?.recipe) {
+                    this.host.updateAsset(linkedAssetId, {
+                        recipe: { ...existing.recipe, prompt: tags.positive, negative: tags.negative, model },
+                    });
+                }
+            }
+            this.announce('已按最新设置重新生成 Tag，点击「重绘」即可按新 Tag 出图。');
+        } catch (error) {
+            this.announce(error.message || '重新生成 Tag 失败。');
+        } finally {
+            this.suggesting = false;
+            if (this.drawer === 'direction') this.renderDirection();
+            if (this.drawer === 'library') this.renderLibrary();
+        }
+    }
+
+    async deleteLibraryAsset(asset) {
+        if (!asset || this.demo || !this.host.ready) return;
+        const ok = this.host.deleteAsset(asset.id);
+        if (!ok) { this.announce('找不到要删除的素材。'); return; }
+        if (this.reuseAssetId === asset.id) this.reuseAssetId = null;
+        await this.mutateRoom(room => {
+            if (room.sprite === asset.id) delete room.sprite;
+            if (room.background === asset.id) delete room.background;
+            if (Array.isArray(room.cast)) room.cast = room.cast.filter(member => member.id !== asset.id);
+            if (room.scenes) {
+                for (const scene of Object.values(room.scenes)) {
+                    for (const key of ['sprite', 'background', 'cg']) {
+                        if (scene?.[key] === asset.id) delete scene[key];
+                    }
+                }
+            }
+        });
+        this.announce(`已从素材库删除「${asset.label}」。`);
+        if (this.drawer === 'library') this.renderLibrary();
+        if (this.drawer === 'direction') this.renderDirection();
+    }
+
     async redrawAsset(asset) {
         if (!asset?.recipe || this.demo || !this.host.ready || this.imageRequest || this.directionRequest || this.saving || this.suggesting) {
             if (!this.demo) this.announce('请等待当前生图或编排任务完成后再重绘。');
@@ -1445,6 +1687,7 @@ ${tag.negative || ''}`),
             negative: asset.recipe.negative || '',
             model,
             seed,
+            ...(asset.recipe.nsfwActive ? { nsfwActive: true } : {}),
         };
         let payload;
         try { payload = buildImageRequest(values, this.settings.novel); }

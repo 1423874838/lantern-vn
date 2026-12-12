@@ -1,6 +1,6 @@
 {
-  "name": "lantern-vn",
-  "version": "1.5.1",
-  "private": true,
-  "type": "module"
+    "name": "lantern-vn",
+    "version": "1.7.0",
+    "private": true,
+    "type": "module"
 }

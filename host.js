@@ -164,6 +164,88 @@ export function createHost(getContext) {
             context.saveSettingsDebounced();
             return true;
         },
+        deleteAsset(id) {
+            const context = getContext();
+            const stored = context?.extensionSettings?.[STORE];
+            if (!stored?.assets?.some(asset => asset.id === id)) return false;
+            context.extensionSettings[STORE] = {
+                ...stored, assets: stored.assets.filter(asset => asset.id !== id),
+            };
+            context.saveSettingsDebounced();
+            return true;
+        },
+        async listWorldbooks() {
+            const context = getContext();
+            const names = new Set();
+            try {
+                const fromCtx = context?.getWorldInfoNames?.();
+                if (Array.isArray(fromCtx)) fromCtx.forEach(n => { if (typeof n === 'string' && n.trim()) names.add(n.trim()); });
+            } catch {}
+            if (!names.size) {
+                try {
+                    const mod = await import(/* @vite-ignore */ '/scripts/world-info.js');
+                    if (Array.isArray(mod?.world_names)) mod.world_names.forEach(n => { if (typeof n === 'string' && n.trim()) names.add(n.trim()); });
+                } catch {}
+            }
+            if (!names.size && context?.getRequestHeaders) {
+                try {
+                    const res = await fetch('/api/worldinfo/list', { method: 'POST', headers: context.getRequestHeaders(), body: '{}' });
+                    if (res.ok) {
+                        const data = await res.json();
+                        const list = Array.isArray(data) ? data : Array.isArray(data?.world_names) ? data.world_names : [];
+                        list.forEach(n => { if (typeof n === 'string' && n.trim()) names.add(n.trim()); });
+                    }
+                } catch {}
+            }
+            return Array.from(names).sort((a, b) => a.localeCompare(b, 'zh-Hans-CN'));
+        },
+        async readWorldbooks(selectedNames = [], scanTexts = []) {
+            if (!Array.isArray(selectedNames) || !selectedNames.length) return null;
+            const context = getContext();
+            let loader = typeof context?.loadWorldInfo === 'function' ? name => context.loadWorldInfo(name) : null;
+            if (!loader) {
+                try {
+                    const mod = await import(/* @vite-ignore */ '/scripts/world-info.js');
+                    if (typeof mod?.loadWorldInfo === 'function') loader = name => mod.loadWorldInfo(name);
+                } catch {}
+            }
+            if (!loader && context?.getRequestHeaders) {
+                loader = async name => {
+                    const res = await fetch('/api/worldinfo/get', {
+                        method: 'POST', headers: context.getRequestHeaders(), body: JSON.stringify({ name }),
+                    });
+                    return res.ok ? res.json() : null;
+                };
+            }
+            if (!loader) return null;
+            const corpus = scanTexts.filter(Boolean).join('\n').toLowerCase();
+            const entries = [];
+            let budget = 8000;
+            for (const name of selectedNames.slice(0, 10)) {
+                if (budget <= 0) break;
+                let data;
+                try { data = await loader(name); } catch { continue; }
+                const rawEntries = data?.entries && typeof data.entries === 'object' ? Object.values(data.entries) : [];
+                for (const entry of rawEntries) {
+                    if (!entry || entry.disable) continue;
+                    const rawContent = typeof entry.content === 'string' ? entry.content.trim() : '';
+                    if (!rawContent) continue;
+                    const keys = [
+                        ...(Array.isArray(entry.key) ? entry.key : []),
+                        ...(Array.isArray(entry.keysecondary) ? entry.keysecondary : []),
+                    ].filter(k => typeof k === 'string' && k.trim()).map(k => k.trim().toLowerCase());
+                    const matched = !corpus || entry.constant === true || !keys.length || keys.some(k => corpus.includes(k));
+                    if (!matched) continue;
+                    const rendered = (typeof context?.substituteParams === 'function' ? context.substituteParams(rawContent) : rawContent).trim();
+                    if (!rendered) continue;
+                    const clipped = rendered.slice(0, Math.min(1200, budget));
+                    budget -= clipped.length;
+                    entries.push({ world: name, title: typeof entry.comment === 'string' ? entry.comment.trim().slice(0, 80) : '', content: clipped });
+                    if (budget <= 0) break;
+                }
+            }
+            return entries.length ? { books: selectedNames.slice(0, 10), entries } : null;
+        },
         preferences() {
             return normalizePreferences(getContext()?.extensionSettings?.[STORE]?.preferences);
         },

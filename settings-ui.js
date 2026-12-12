@@ -77,6 +77,48 @@ export function showSettings(container, theater, selected = 'general') {
         const autoInferEffects = add('自动从台词与场景推断轻量演出与天气', 'checkbox', prefs.autoInferEffects);
         const auto = add('自动编排新回复并生图', 'checkbox', prefs.auto);
         const useBook = add('读取柏宝书的人物和场景资料', 'checkbox', prefs.useBook);
+        const selectedWorldbooks = new Set(prefs.worldbooks || []);
+        const wbBox = node('details');
+        wbBox.className = 'lv-advanced';
+        wbBox.open = selectedWorldbooks.size > 0;
+        const wbSummary = node('summary', `读取酒馆世界书发给副 API（已选 ${selectedWorldbooks.size} 本）`);
+        const wbList = node('div');
+        wbList.className = 'lv-worldbook-list';
+        const renderWbList = names => {
+            wbSummary.textContent = `读取酒馆世界书发给副 API（已选 ${selectedWorldbooks.size} 本）`;
+            if (!names.length) {
+                const empty = node('p', theater.demo ? '演示模式不可读取酒馆世界书。' : '暂未检测到可用世界书，请确认酒馆已导入世界书后点击刷新。');
+                empty.className = 'lv-help';
+                wbList.replaceChildren(empty);
+                return;
+            }
+            wbList.replaceChildren(...names.map(name => {
+                const row = node('label');
+                row.className = 'lv-check';
+                const cb = node('input');
+                cb.type = 'checkbox';
+                cb.checked = selectedWorldbooks.has(name);
+                cb.onchange = () => {
+                    if (cb.checked) selectedWorldbooks.add(name);
+                    else selectedWorldbooks.delete(name);
+                    wbSummary.textContent = `读取酒馆世界书发给副 API（已选 ${selectedWorldbooks.size} 本）`;
+                };
+                row.append(cb, node('span', name));
+                return row;
+            }));
+        };
+        const refreshWb = async () => {
+            if (theater.demo) { renderWbList([]); return; }
+            wbList.replaceChildren(node('p', '正在读取世界书列表…'));
+            const names = await theater.host.listWorldbooks();
+            renderWbList(names);
+        };
+        const wbRefreshBtn = node('button', '刷新世界书列表');
+        wbRefreshBtn.type = 'button';
+        wbRefreshBtn.onclick = () => void refreshWb();
+        wbBox.append(wbSummary, wbList, wbRefreshBtn);
+        form.append(wbBox);
+        void refreshWb();
         const speed = add('自动播放基础停留时间（毫秒）', 'number', prefs.autoplayMs, { min: 500, max: 10000, step: 100, required: true });
         const kindFields = Object.fromEntries(Object.entries(KINDS).map(([key, label]) => [key, add(`编排时生成${label}`, 'checkbox', prefs.kinds[key])]));
         help('自动编排只处理剧场打开后收到的完整回复。手动编排处理当前回复。发生变化的项目才请求生图，可能消耗 Anlas。桌面快捷键：Space/→ 推进、← 回退、A 自动、按住 Ctrl 快进、H 隐藏界面。');
@@ -90,6 +132,7 @@ export function showSettings(container, theater, selected = 'general') {
             next.autoInferEffects = autoInferEffects.checked;
             next.auto = auto.checked;
             next.useBook = useBook.checked;
+            next.worldbooks = Array.from(selectedWorldbooks);
             next.autoplayMs = speed.valueAsNumber;
             next.kinds = Object.fromEntries(Object.entries(kindFields).map(([key, input]) => [key, input.checked]));
         });

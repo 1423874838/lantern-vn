@@ -20,6 +20,27 @@ export function inferWeather(bgAsset) {
     return null;
 }
 
+export function isTransitionNarration(frame) {
+    if (!frame || frame.role !== 'narration' || frame.speaker) return false;
+    const trimmed = (frame.text || '').trim().replace(/^[（(]|[)）]$/g, '').trim();
+    if (!trimmed || trimmed.length > 48) return false;
+    return /^(?:第[一二三四五六七八九十百\d]+[天日夜周月年]|[一二两三四五六七八九十百\d]+(?:个)?(?:天|日|夜|周|星期|月|年|小时|分钟)(?:之)?后|次日|隔天|翌日|数小时后|几小时后|几天后|数日后|几天之后|不知过了多久|转眼间|时光流逝|时间一分一秒过去|与此同时|另一边|画面一转|镜头一转)/.test(trimmed);
+}
+
+export function emoteCountForIntensity(intensity, raw = '') {
+    if (Number.isFinite(Number(intensity)) && Number(intensity) >= 3) {
+        return Math.max(3, Math.min(15, Math.round(Number(intensity))));
+    }
+    const level = Number(intensity) || 0;
+    if (level === 1) return 4;
+    if (level === 2) return 8;
+    if (level >= 3) return 13;
+    const bangs = (raw.match(/[！!♥♡❤♪♫？?]/g) || []).length;
+    if (bangs >= 4) return 14;
+    if (bangs >= 2) return 9;
+    return 5;
+}
+
 export function inferBeatEffects(frame) {
     const raw = frame?.text || '';
     if (!raw) return {};
@@ -27,34 +48,35 @@ export function inferBeatEffects(frame) {
     if (/！？|？！|\?!|!\?/.test(raw)) {
         out.fx = 'shake';
         out.motion = { actor: frame.actor || '', type: 'shake' };
-        out.emote = { actor: frame.actor || '', type: 'shock' };
+        out.emote = { actor: frame.actor || '', type: 'shock', count: emoteCountForIntensity(0, raw) };
         return out;
     }
-    if (/轰隆|巨响|剧烈震动|猛烈撞击|雷鸣|砰！|啪！/.test(raw)) out.fx = 'shake';
+    if (/射精|射了出来|射入|内射|颜射|口爆|高潮|绝顶|脑海一片空白|达到顶峰|喷涌而出/.test(raw)) out.fx = 'rapid-flash';
+    else if (/剧烈撞击|猛烈撞击|狠狠撞|用力顶|猛地一顶|深处撞|撞得|轰隆|巨响|剧烈震动|雷鸣|砰！|啪！/.test(raw)) out.fx = 'shake';
     else if (/刺眼.*光|白光一闪|闪电划破|强光/.test(raw)) out.fx = 'flash';
 
     if (/[♥♡❤]/.test(raw)) {
-        out.emote = { actor: frame.actor || '', type: 'heart' };
+        out.emote = { actor: frame.actor || '', type: 'heart', count: emoteCountForIntensity(0, raw) };
         out.motion = { actor: frame.actor || '', type: 'bounce' };
     } else if (/[♪♫]/.test(raw)) {
-        out.emote = { actor: frame.actor || '', type: 'music' };
+        out.emote = { actor: frame.actor || '', type: 'music', count: emoteCountForIntensity(0, raw) };
         out.motion = { actor: frame.actor || '', type: 'bounce' };
     } else if (/颤抖|发抖|浑身一震|哆嗦/.test(raw)) {
         out.motion = { actor: frame.actor || '', type: 'shiver' };
     } else if (/猛地站起|跳了起来|吓了一跳|惊呼/.test(raw)) {
         out.motion = { actor: frame.actor || '', type: 'jump' };
-        out.emote = { actor: frame.actor || '', type: 'shock' };
+        out.emote = { actor: frame.actor || '', type: 'shock', count: 9 };
     } else if (/点了点头|微微点头|轻轻颔首/.test(raw)) {
         out.motion = { actor: frame.actor || '', type: 'nod' };
     } else if (/凑近|俯下身|探身|身体前倾/.test(raw)) {
         out.motion = { actor: frame.actor || '', type: 'lean' };
     } else if (/叹了口气|轻叹|垂下头|无奈地笑/.test(raw)) {
         out.motion = { actor: frame.actor || '', type: 'slump' };
-        out.emote = { actor: frame.actor || '', type: 'sweat' };
+        out.emote = { actor: frame.actor || '', type: 'sweat', count: 4 };
     } else if (frame.role === 'actor' && /^[「『“"]?[…\.。]{2,6}[」』”"]?$/.test(raw.trim())) {
-        out.emote = { actor: frame.actor || '', type: 'ellipsis' };
+        out.emote = { actor: frame.actor || '', type: 'ellipsis', count: 3 };
     } else if (frame.role === 'actor' && raw.length <= 24 && /[？?][」』”"]?$/.test(raw.trim())) {
-        out.emote = { actor: frame.actor || '', type: 'question' };
+        out.emote = { actor: frame.actor || '', type: 'question', count: 5 };
     }
     return out;
 }
