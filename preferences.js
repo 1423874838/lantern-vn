@@ -10,6 +10,11 @@ export const SAMPLERS = {
     k_dpmpp_2m_sde: 'DPM++ 2M SDE',
 };
 export const SCHEDULES = ['karras', 'native', 'exponential', 'polyexponential'];
+export const DIALOGUE_FONT_SIZES = {
+    0: '自动（随屏幕调整）',
+    ...Object.fromEntries(Array.from({ length: 29 }, (_, i) => [12 + i, `${12 + i} px`])),
+};
+
 export const TYPEWRITER_SPEEDS = {
     0: '关闭（瞬时显示）',
     18: '较快（18ms/字）',
@@ -577,6 +582,7 @@ export function defaultPreferences() {
     return {
         autoplayMs: 1900,
         typewriterSpeed: 28,
+        dialogueFontSize: 0,
         stageEffects: true,
         ambientParticles: true,
         autoInferEffects: true,
@@ -662,6 +668,7 @@ export function normalizePreferences(input) {
         tagGuide,
         fanworkRoster,
         typewriterSpeed: Number.isFinite(Number(data.typewriterSpeed)) ? Math.max(0, Math.min(120, Number(data.typewriterSpeed))) : defaults.typewriterSpeed,
+        dialogueFontSize: Object.hasOwn(DIALOGUE_FONT_SIZES, data.dialogueFontSize) ? Number(data.dialogueFontSize) : defaults.dialogueFontSize,
         stageEffects: data.stageEffects !== undefined ? Boolean(data.stageEffects) : defaults.stageEffects,
         ambientParticles: data.ambientParticles !== undefined ? Boolean(data.ambientParticles) : defaults.ambientParticles,
         autoInferEffects: data.autoInferEffects !== undefined ? Boolean(data.autoInferEffects) : defaults.autoInferEffects,

@@ -6,6 +6,7 @@ import { imageSeed, recordImageSeed } from './image-seed.js';
 import { modelForKind } from './preferences.js';
 import { isV5 } from './providers.js';
 import { showSettings } from './settings-ui.js';
+import { characters, measureDialogue, pageAtOffset } from './pagination.js';
 import { AmbientCanvas, EMOTE_GLYPHS, emoteCountForIntensity, inferBeatEffects, inferWeather, isTransitionNarration } from './effects.js';
 
 const markup = `
@@ -81,9 +82,9 @@ const markup = `
     <footer class="lv-footer">
         <nav class="lv-playback" aria-label="播放控制">
             <button type="button" data-action="wand" title="打开酒馆魔法棒" aria-label="打开酒馆魔法棒"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 18 12-12 3 3L6 21zM12 9l3 3M6 2v6M3 5h6M19 13v6M16 16h6M19 1v4M17 3h4"/></svg></button>
-            <button type="button" data-action="prev" title="上一句（←）" aria-label="上一句"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg></button>
+            <button type="button" data-action="prev" title="上一页（←）" aria-label="上一页"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg></button>
             <span class="lv-counter" data-ui="counter"></span>
-            <button type="button" data-action="next" title="下一句（→）" aria-label="下一句"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></button>
+            <button type="button" data-action="next" title="下一页（→）" aria-label="下一页"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></button>
             <button type="button" data-action="auto" aria-pressed="false" title="自动播放（A）">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4 19 12 6 20Z"/></svg>自动
             </button>
@@ -199,6 +200,8 @@ class Theater {
         this.previewChat = [...demoChat];
         this.frames = [];
         this.cursor = 0;
+        this.layout = { pages: [''] };
+        this.page = 0;
         this.cache = [];
         this.settings = host.preferences();
         this.settingsTab = 'general';
@@ -221,6 +224,16 @@ class Theater {
         const form = this.ui.studioForm.elements;
         this.setStudioModel(modelForKind(this.settings.novel, form.kind.value));
         this.bindStageAdvance();
+        const reflow = (fontsChanged = false) => {
+            if (!this.dialog.open || this.ui.dialogue.hidden || !this.layout.text) return;
+            if (this.layoutDialogue(this.layout.text, false, false, fontsChanged)) {
+                this.updatePlayback();
+                if (this.auto) this.queueAuto();
+            }
+        };
+        if (typeof ResizeObserver === 'function') new ResizeObserver(() => reflow()).observe(this.ui.line);
+        else window.addEventListener('resize', () => reflow());
+        document.fonts?.addEventListener('loadingdone', () => reflow(true));
         this.dialog.addEventListener('click', event => this.click(event));
         this.dialog.addEventListener('keydown', event => this.key(event));
         this.dialog.addEventListener('keyup', event => this.keyUp(event));
@@ -353,7 +366,7 @@ class Theater {
         if (edited || force) {
             const previous = this.frame()?.id;
             const latestMessage = this.frames.at(-1)?.message ?? -1;
-            const atEnd = this.cursor >= this.frames.length - 1;
+            const atEnd = !this.hasNextPage();
             const hadFrames = this.frames.length > 0;
             if (edited) {
                 this.filteredStory = filtered?.values;
@@ -847,7 +860,7 @@ class Theater {
         }
     }
 
-    paint() {
+    paint(fromEnd = false) {
         const frame = this.frame();
         const session = this.session();
         const assets = this.library();
@@ -959,17 +972,14 @@ class Theater {
             this.ui.line.dataset.role = frame?.role || 'narration';
 
             const fullText = frame?.text || (session ? '此处还没有可播放的台词。' : '请回到酒馆选择一个角色或群聊。');
-            if (frameChanged) {
-                this.renderLineText(fullText);
-            } else if (!this.typing) {
-                this.ui.line.textContent = fullText;
-                this.ui.arrow.classList.toggle('lv-arrow-ready', this.cursor < this.frames.length - 1);
-            }
+            this.ui.line.style.fontSize = this.settings.dialogueFontSize ? `${this.settings.dialogueFontSize}px` : '';
+            this.layoutDialogue(fullText, frameChanged, fromEnd);
+        } else {
+            this.layout = { pages: [''] };
+            this.page = 0;
         }
 
-        this.ui.counter.textContent = `${frame ? this.cursor + 1 : 0} / ${this.frames.length}`;
-        for (const next of this.dialog.querySelectorAll('[data-action="next"]')) next.disabled = this.cursor >= this.frames.length - 1 && !this.typing;
-        this.dialog.querySelector('[data-action="prev"]').disabled = this.cursor <= 0;
+        this.updatePlayback();
         this.dialog.querySelector('[data-action="demo"]').textContent = this.demo ? this.host.session() ? '当前聊天' : '重播' : '演示';
         this.dialog.querySelector('[data-action="wand"]').hidden = !this.host.ready || !document.getElementById('extensionsMenuButton');
         this.ui.input.disabled = !session?.key;
@@ -981,6 +991,37 @@ class Theater {
         if (this.auto && !this.typing) this.queueAuto();
     }
 
+    layoutDialogue(text, frameChanged, fromEnd, fontsChanged = false) {
+        const prior = this.layout;
+        const layout = measureDialogue(this.ui.line, text, fontsChanged ? null : prior);
+        if (!frameChanged && layout === prior) return false;
+        const offset = frameChanged ? 0 : prior.pages.slice(0, this.page).join('').length;
+        this.layout = layout;
+        this.page = fromEnd ? layout.pages.length - 1 : pageAtOffset(layout.pages, offset);
+        const pageText = layout.pages[this.page];
+        if (frameChanged) this.renderLineText(pageText);
+        else if ((this.typing?.full ?? this.ui.line.textContent) !== pageText) {
+            this.stopTypewriter(false);
+            this.ui.line.textContent = pageText;
+        }
+        return true;
+    }
+
+    hasNextPage() {
+        return this.page + 1 < this.layout.pages.length || this.cursor + 1 < this.frames.length;
+    }
+
+    updatePlayback() {
+        const { pages } = this.layout;
+        this.ui.counter.textContent = `${this.frame() ? this.cursor + 1 : 0} / ${this.frames.length}`;
+        if (pages.length > 1) this.ui.counter.dataset.page = `${this.page + 1}/${pages.length} 页`;
+        else delete this.ui.counter.dataset.page;
+        const more = this.hasNextPage();
+        this.ui.arrow.classList.toggle('lv-arrow-ready', more && !this.typing);
+        for (const next of this.dialog.querySelectorAll('[data-action="next"]')) next.disabled = !more && !this.typing;
+        this.dialog.querySelector('[data-action="prev"]').disabled = !this.cursor && !this.page;
+    }
+
     stopTypewriter(reveal = false) {
         if (!this.typing) return false;
         clearTimeout(this.typing.timer);
@@ -988,8 +1029,7 @@ class Theater {
         this.typing = null;
         if (reveal) {
             this.ui.line.textContent = full;
-            this.ui.arrow.classList.toggle('lv-arrow-ready', this.cursor < this.frames.length - 1);
-            for (const next of this.dialog.querySelectorAll('[data-action="next"]')) next.disabled = this.cursor >= this.frames.length - 1;
+            this.updatePlayback();
             if (this.auto) this.queueAuto();
         }
         return true;
@@ -997,14 +1037,12 @@ class Theater {
 
     renderLineText(fullText) {
         this.stopTypewriter(false);
-        this.ui.line.scrollTop = 0;
         const speed = this.skipping || this.ctrlSkipping ? 0 : Number(this.settings.typewriterSpeed || 0);
         if (!speed || fullText.length <= 1) {
             this.ui.line.textContent = fullText;
-            this.ui.arrow.classList.toggle('lv-arrow-ready', this.cursor < this.frames.length - 1);
             return;
         }
-        const chars = Array.from(fullText);
+        const chars = characters(fullText);
         let index = 0;
         this.ui.line.textContent = '';
         this.ui.arrow.classList.remove('lv-arrow-ready');
@@ -1012,7 +1050,6 @@ class Theater {
             if (!this.typing) return;
             index += 1;
             this.ui.line.textContent = chars.slice(0, index).join('');
-            this.ui.line.scrollTop = this.ui.line.scrollHeight;
             if (index >= chars.length) {
                 this.stopTypewriter(true);
                 return;
@@ -1234,15 +1271,31 @@ class Theater {
         if (this.uiHidden) { this.setUiHidden(false); return; }
         if (this.drawer) return;
         if (this.typing) { this.stopTypewriter(true); return; }
-        if (this.cursor < this.frames.length - 1) this.jump(this.cursor + 1);
+        this.turnPage(1);
     }
 
-    jump(index) {
+    turnPage(delta) {
+        const page = this.page + delta;
+        if (page >= 0 && page < this.layout.pages.length) {
+            this.page = page;
+            this.renderLineText(this.layout.pages[page]);
+            this.updatePlayback();
+            if (this.auto) this.queueAuto();
+        } else if (this.frames[this.cursor + delta]) {
+            this.jump(this.cursor + delta, delta < 0);
+        }
+    }
+
+    jump(index, fromEnd = false) {
         const next = Math.max(0, Math.min(index, this.frames.length - 1));
+        if (this.cursor === next && this.page) {
+            this.page = 0;
+            this.renderLineText(this.layout.pages[0]);
+        }
         this.cursor = next;
         if (!this.directionRequest && !this.imageRequest) this.announce('');
         try { if (this.frame()) localStorage.setItem(`lantern-vn:${this.keyId}`, this.frame().id); } catch {}
-        this.paint();
+        this.paint(fromEnd);
         if (this.drawer === 'direction') this.renderDirection();
     }
 
@@ -1266,12 +1319,12 @@ class Theater {
         if (this.skipping || this.ctrlSkipping) {
             this.stopTypewriter(true);
             this.skipTimer = setInterval(() => {
-                if (this.drawer || this.frame()?.role === 'choices' || this.cursor >= this.frames.length - 1) {
+                if (this.drawer || this.frame()?.role === 'choices' || !this.hasNextPage()) {
                     this.setSkip(false);
                     this.ctrlSkipping = false;
                     return;
                 }
-                this.jump(this.cursor + 1);
+                this.turnPage(1);
             }, 130);
         }
     }
@@ -1279,11 +1332,11 @@ class Theater {
     queueAuto() {
         clearTimeout(this.autoTimer);
         if (!this.auto || this.drawer || !this.frame() || this.typing) return;
-        if (this.cursor >= this.frames.length - 1 || this.frame()?.role === 'choices') {
+        if (!this.hasNextPage() || this.frame()?.role === 'choices') {
             this.setAuto(false);
             return;
         }
-        this.autoTimer = setTimeout(() => this.jump(this.cursor + 1), Math.min(16000, this.settings.autoplayMs + 68 * this.frame().text.length));
+        this.autoTimer = setTimeout(() => this.turnPage(1), Math.min(16000, this.settings.autoplayMs + 68 * this.layout.pages[this.page].length));
     }
 
     setProgress(message) {
@@ -1320,7 +1373,7 @@ class Theater {
         } else if (event.key === 'ArrowLeft') {
             event.preventDefault();
             this.setSkip(false);
-            this.jump(this.cursor - 1);
+            this.turnPage(-1);
         } else if (event.key.toLowerCase() === 'a') this.setAuto(!this.auto);
     }
 
@@ -1349,7 +1402,7 @@ class Theater {
         else if (action === 'drawerClose') this.openPane(null);
         else if (action === 'hideUi') this.setUiHidden(true);
         else if (action === 'next') this.advance();
-        else if (action === 'prev') { this.setSkip(false); this.jump(this.cursor - 1); }
+        else if (action === 'prev') { this.setSkip(false); this.turnPage(-1); }
         else if (action === 'auto') this.setAuto(!this.auto);
         else if (action === 'skip') this.setSkip(!this.skipping);
         else if (action === 'wand') this.openWand();

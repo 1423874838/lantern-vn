@@ -375,6 +375,7 @@
     inset: auto 0 var(--lv-bottom-size);
     z-index: 4;
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     justify-items: center;
     padding: 0 var(--lv-right) 16px var(--lv-left);
     transition: opacity 200ms, transform 240ms var(--lv-ease);
@@ -435,11 +436,9 @@
     font: 400 clamp(18px, 1.7vw, 26px)/1.72 var(--lv-serif);
     letter-spacing: .035em;
     text-shadow: 0 1px 5px #090911;
-    overflow: auto;
-    max-height: min(31vh, 240px);
+    min-height: 2lh;
     overflow-wrap: anywhere;
     white-space: pre-wrap;
-    scrollbar-width: thin;
 }
 .lv-line[data-role="narration"] { color: #f3eee7; }
 .lv-line[data-role="inner"] { color: #e4dbea; font-style: italic; }
@@ -473,6 +472,7 @@
 .lv-playback button:is([data-action="next"], [data-action="prev"]) { width: 36px; }
 .lv-playback button[aria-pressed="true"] svg { fill: currentColor; }
 .lv-counter { min-width: 52px; text-align: center; font: 13px/1.4 "Segoe UI", system-ui, sans-serif; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.lv-counter[data-page]::after { content: attr(data-page); display: block; font-size: 11px; line-height: 1.2; color: var(--lv-gold); }
 .lv-composer {
     display: flex;
     align-items: center;
@@ -1265,7 +1265,7 @@
     .lv-tools .lv-close::before { display: none; }
     .lv-dialogue { min-height: 66px; }
     .lv-speaker { font-size: 15px; margin-bottom: 3px; }
-    .lv-line { font-size: 16px; max-height: 23vh; line-height: 1.55; }
+    .lv-line { font-size: 16px; line-height: 1.55; }
     .lv-story-area { padding-bottom: 4px; }
     .lv-footer { display: flex; gap: 4px; padding-top: 0; padding-bottom: env(safe-area-inset-bottom); }
     .lv-composer .lv-primary { min-height: 32px; padding: 3px 10px; }

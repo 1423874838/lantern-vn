@@ -1,5 +1,5 @@
 import { KINDS, MODELS } from './story.js';
-import { apiEndpoint, BACKGROUND_PARAMS, composeBatchTagPrompt, composeDecisionPrompt, composeTagPrompt, DEFAULT_TEMPLATES, DIRECTOR_GUIDE, filterText, readKey, remembersKey, SAMPLERS, saveKey, SCHEDULES, STORY_RULES, TAG_WRITING_GUIDE, TYPEWRITER_SPEEDS, validateRegex } from './preferences.js';
+import { apiEndpoint, BACKGROUND_PARAMS, composeBatchTagPrompt, composeDecisionPrompt, composeTagPrompt, DEFAULT_TEMPLATES, DIALOGUE_FONT_SIZES, DIRECTOR_GUIDE, filterText, readKey, remembersKey, SAMPLERS, saveKey, SCHEDULES, STORY_RULES, TAG_WRITING_GUIDE, TYPEWRITER_SPEEDS, validateRegex } from './preferences.js';
 import { isV5 } from './providers.js';
 
 const sections = { general: '演出', regex: '正则', novel: 'NovelAI', api: '副 API', templates: '生图提示词' };
@@ -73,6 +73,8 @@ export function showSettings(container, theater, selected = 'general') {
     }
 
     if (selected === 'general') {
+        const fontSize = add('对话框字号', 'select', prefs.dialogueFontSize, { options: DIALOGUE_FONT_SIZES });
+        help('每页最多显示两行。长段落会自动翻页显示，编排和演出仍按原段落处理。');
         const typewriter = add('打字机文字速度', 'select', String(prefs.typewriterSpeed), { options: TYPEWRITER_SPEEDS });
         const stageEffects = add('启用 Galgame 演出特效（转场、震动、闪光、立绘动作与情绪气泡）', 'checkbox', prefs.stageEffects);
         const ambientParticles = add('启用环境氛围粒子（雨丝、飘雪、落樱、萤火、光尘）', 'checkbox', prefs.ambientParticles);
@@ -128,6 +130,7 @@ export function showSettings(container, theater, selected = 'general') {
         action('编排当前回复', () => void theater.directReply({ manual: true })).disabled = theater.demo;
         action('取消当前编排', () => void theater.cancelDirection()).disabled = theater.demo;
         save(next => {
+            next.dialogueFontSize = Number(fontSize.value);
             next.typewriterSpeed = Number(typewriter.value);
             next.stageEffects = stageEffects.checked;
             next.ambientParticles = ambientParticles.checked;
