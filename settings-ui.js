@@ -77,6 +77,7 @@ export function showSettings(container, theater, selected = 'general') {
         help('每页最多显示两行。长段落会自动翻页显示，编排和演出仍按原段落处理。');
         const typewriter = add('打字机文字速度', 'select', String(prefs.typewriterSpeed), { options: TYPEWRITER_SPEEDS });
         const stageEffects = add('启用 Galgame 演出特效（转场、震动、闪光、立绘动作与情绪气泡）', 'checkbox', prefs.stageEffects);
+        const mangaEffects = add('成人场景漫画拟声词与爱心（每个 2 秒，最多同时 10 个）', 'checkbox', prefs.mangaEffects);
         const ambientParticles = add('启用环境氛围粒子（雨丝、飘雪、落樱、萤火、光尘）', 'checkbox', prefs.ambientParticles);
         const autoInferEffects = add('自动从台词与场景推断轻量演出与天气', 'checkbox', prefs.autoInferEffects);
         const auto = add('自动编排并生图（酒馆正文输出完成后自动调用副 API 编排并调用 NovelAI 生图）', 'checkbox', prefs.auto);
@@ -133,6 +134,7 @@ export function showSettings(container, theater, selected = 'general') {
             next.dialogueFontSize = Number(fontSize.value);
             next.typewriterSpeed = Number(typewriter.value);
             next.stageEffects = stageEffects.checked;
+            next.mangaEffects = mangaEffects.checked;
             next.ambientParticles = ambientParticles.checked;
             next.autoInferEffects = autoInferEffects.checked;
             next.auto = auto.checked;
@@ -519,7 +521,7 @@ export function showSettings(container, theater, selected = 'general') {
         const refresh = () => {
             const guide = common.value.trim() || TAG_WRITING_GUIDE;
             if (target.value === 'decision') {
-                output.value = composeDecisionPrompt(decision.value.trim() || DIRECTOR_GUIDE);
+                output.value = composeDecisionPrompt(decision.value.trim() || DIRECTOR_GUIDE, !prefs.kinds.cg);
             } else if (target.value === 'batch') {
                 output.value = composeBatchTagPrompt(readTemplates(), guide);
             } else {

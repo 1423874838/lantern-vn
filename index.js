@@ -7,7 +7,7 @@ import { modelForKind } from './preferences.js';
 import { isV5 } from './providers.js';
 import { showSettings } from './settings-ui.js';
 import { characters, measureDialogue, pageAtOffset } from './pagination.js';
-import { AmbientCanvas, EMOTE_GLYPHS, emoteCountForIntensity, inferBeatEffects, inferWeather, isTransitionNarration } from './effects.js';
+import { AmbientCanvas, MangaOverlay, EMOTE_GLYPHS, emoteCountForIntensity, inferBeatEffects, inferWeather, isTransitionNarration } from './effects.js';
 
 const markup = `
 <div class="lv-app">
@@ -66,6 +66,7 @@ const markup = `
         <canvas class="lv-particles" data-ui="particles" aria-hidden="true" hidden></canvas>
         <div class="lv-vignette"></div>
         </div>
+        <div class="lv-manga" data-ui="manga" aria-hidden="true"></div>
         <div class="lv-eyes" data-ui="eyes" aria-hidden="true"></div>
         <div class="lv-fx-overlay" data-ui="fxOverlay" aria-hidden="true"></div>
         <div class="lv-progress-pill" data-ui="progress" aria-live="polite" hidden><span class="lv-progress-dot" aria-hidden="true"></span><span data-ui="progressText"></span></div>
@@ -221,6 +222,16 @@ class Theater {
         this.activeDirectionJobKey = null;
         this.discardedJobs = new Set();
         this.ambient = new AmbientCanvas(this.ui.particles);
+        this.manga = new MangaOverlay(this.ui.manga);
+        this.reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+        this.reduceMotion.addEventListener?.('change', () => this.syncManga());
+        document.addEventListener('visibilitychange', () => this.syncManga());
+        this.dialog.addEventListener('close', () => this.syncManga());
+        if (typeof ResizeObserver === 'function') {
+            new ResizeObserver(([entry]) => {
+                this.ui.manga.style.setProperty('--lv-text-height', entry.target.offsetHeight + 'px');
+            }).observe(this.ui.dialogue.parentElement);
+        }
         const form = this.ui.studioForm.elements;
         this.setStudioModel(modelForKind(this.settings.novel, form.kind.value));
         this.bindStageAdvance();
@@ -295,6 +306,7 @@ class Theater {
         this.stopTypewriter(true);
         this.ambient.setPaused(true);
         this.suspended = true;
+        this.manga.setContact(null);
         this.host.setPerformancePrompt('');
         clearInterval(this.poll);
         // Release the browser top layer and inertness before invoking Tavern's own menu.
@@ -306,6 +318,7 @@ class Theater {
 
     close() {
         const standalone = !this.host.ready;
+        this.mangaContact = null;
         this.setAuto(false);
         this.setSkip(false);
         this.stopTypewriter(true);
@@ -860,6 +873,12 @@ class Theater {
         }
     }
 
+    syncManga() {
+        const play = this.dialog.open && !document.hidden && !this.suspended && !this.drawer
+            && !this.skipping && !this.reduceMotion.matches && this.settings.stageEffects && this.settings.mangaEffects;
+        this.manga.setContact(play ? this.mangaContact : null);
+    }
+
     paint(fromEnd = false) {
         const frame = this.frame();
         const session = this.session();
@@ -893,6 +912,8 @@ class Theater {
         this.ui.camera.dataset.drift = String(Boolean(moving && art.cg));
         this.ui.camera.dataset.rhythm = moving ? String(frame?.rhythm || directed.rhythm || inferred.rhythm || 0) : '0';
         const eye = directed.eyeState;
+        this.mangaContact = !isTransition && eye?.fx !== 'sleep' ? directed.mangaContact : null;
+        this.syncManga();
         this.ui.eyes.dataset.closed = String(Boolean(this.settings.stageEffects && eye?.fx === 'sleep'));
         if (this.lastFxKey !== fxKey) {
             this.lastFxKey = fxKey;
@@ -1313,6 +1334,7 @@ class Theater {
 
     setSkip(value) {
         this.skipping = Boolean(value);
+        this.syncManga();
         if (this.skipping) this.setAuto(false);
         this.dialog.querySelector('[data-action="skip"]')?.setAttribute('aria-pressed', String(this.skipping));
         clearInterval(this.skipTimer);
@@ -1465,6 +1487,7 @@ class Theater {
         this.ui.drawer.hidden = !name;
         this.ui.scrim.hidden = !name;
         this.ambient.setPaused(Boolean(name));
+        this.syncManga();
         for (const region of this.dialog.querySelectorAll('.lv-top, .lv-stage, .lv-footer')) region.inert = !!name;
         for (const pane of Object.keys(paneTitles)) {
             this.ui[`${pane}Pane`].hidden = name !== pane;

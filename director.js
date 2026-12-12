@@ -191,8 +191,15 @@ export function parsePresence(raw, viewer = '') {
     return [...result.values()];
 }
 
-function parseSegmentEffect(row, segment, viewer) {
+const mangaContacts = new Set(['penetration', 'oral']);
+
+function parseSegmentEffect(row, segment, viewer, allowMangaCue) {
     const effect = {};
+    if (allowMangaCue && mangaContacts.has(row.mangaContact) && !row.transition
+        && row.cg?.adults !== false && !row.cg?.photorealistic
+        && !['withdraw', 'internal', 'external'].includes(row.cg?.phase)) {
+        effect.mangaContact = row.mangaContact;
+    }
     const present = parsePresence(row?.present ?? row?.['在场角色'], viewer);
     if (present) effect.present = present;
     if ([1, 2, 3].includes(Number(row.rhythm))) effect.rhythm = Number(row.rhythm);
@@ -321,7 +328,7 @@ export function validatePlan(raw, segments, previous, kinds, memory, viewer, { f
         // Stage effects and CG coverage control display only. They cannot veto a local change.
         if (local.has(segment.id)) plan.push(...local.get(segment.id));
         if (effectsOut) {
-            const effect = parseSegmentEffect(row, segment, viewer) || (mode ? {} : null);
+            const effect = parseSegmentEffect(row, segment, viewer, !kinds.cg) || (mode ? {} : null);
             if (stageOnly) effect.stageOnly = true;
             if (mode === 'withdraw') effect.withdrawal = true;
             if (mode === 'peak' || mode === 'still') effect.cgStill = true;
@@ -332,6 +339,7 @@ export function validatePlan(raw, segments, previous, kinds, memory, viewer, { f
                     const ongoing = {};
                     if (effect.present) ongoing.present = effect.present;
                     if (effect.rhythm) ongoing.rhythm = effect.rhythm;
+                    if (effect.mangaContact) ongoing.mangaContact = effect.mangaContact;
                     if (effect.transition) ongoing.transition = true;
                     if (effect.stageOnly) ongoing.stageOnly = true;
                     if (effect.cgStill) ongoing.cgStill = true;
@@ -411,7 +419,7 @@ export async function planReply(completion, segments, state, memory, kinds, sign
         .slice(0, 35).map(({ kind, visual }) => ({ kind, ...visual }));
     const packed = packSegments(segments);
     const allowedKinds = { background: !!kinds.background, cg: !!kinds.cg };
-    const result = await completion(composeDecisionPrompt(guide), {
+    const result = await completion(composeDecisionPrompt(guide, !kinds.cg && trackCast), {
         allowedKinds, previous: { present: state.present, background: state.background, cg: state.cg.slice(-18), activeNsfwPosition: state.activeNsfwPosition,
             activeCg: state.activeCg?.withdrawn ? undefined : state.activeCg?.visual,
             withdrawnCg: state.activeCg?.withdrawn ? state.activeCg.visual : undefined }, visualMemory: memory,
@@ -611,13 +619,19 @@ export function effectiveCues(frames, cursor, ledger, inferEyes = false) {
         }
     }
     let cgAlt;
+    // A directed pair is active even before the artwork is ready. Result
+    // variants and their holds never inherit the previous motion cue.
+    let mangaContact = currentEffects?.mangaContact;
     if (currentCg) {
         const other = alternate(currentCg.visual.variant);
+        mangaContact = other && currentCg.visual.nsfwActive ? currentCg.visual.contact : undefined;
         cg = variants.get(currentCg.signature);
         cgAlt = other ? variants.get(currentCg.cgGroup.id + '/' + other) : undefined;
         if (!cg) { cg = cgAlt; cgAlt = undefined; }
     }
     return {
+        mangaContact: mangaContacts.has(mangaContact) && !currentEffects?.stageOnly && !currentEffects?.cgStill
+            && !currentEffects?.transition && frames[cursor]?.role !== 'choices' ? mangaContact : undefined,
         cgAlt, cgStill: currentEffects?.cgStill, stageOnly: currentEffects?.stageOnly,
         background, sprite: sprites.get(normalizeLabel(actor)), sprites, cg,
         exited, present, eyeState, rhythm: currentEffects?.rhythm,

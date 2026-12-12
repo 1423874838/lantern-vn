@@ -87,6 +87,80 @@ export function inferBeatEffects(frame) {
     return out;
 }
 
+const mangaWords = {
+    penetration: ['ぱちゅん', 'ずんっ', 'パンッ', 'ゆさっ', 'びくっ', 'ぱんっ', 'ずっ', 'どくん'],
+    oral: ['ちゅっ', 'ちゅく', 'ちゅるっ', 'ちゅぷ', 'ちゅん', 'ぷはっ', 'ちゅう', 'こくっ'],
+};
+const glyphLifetime = 2000;
+const pick = list => list[Math.floor(Math.random() * list.length)];
+
+export class MangaOverlay {
+    constructor(layer) {
+        this.layer = layer;
+        this.live = new Map();
+        this.contact = null;
+        this.timer = null;
+        layer.style.setProperty('--lv-manga-life', glyphLifetime + 'ms');
+    }
+
+    setContact(contact) {
+        const next = Object.hasOwn(mangaWords, contact) ? contact : null;
+        if (next === this.contact) return;
+        clearTimeout(this.timer);
+        this.timer = null;
+        for (const timeout of this.live.values()) clearTimeout(timeout);
+        this.live.clear();
+        this.layer.replaceChildren();
+        this.contact = next;
+        if (next) {
+            this.add(false);
+            this.add(true);
+            this.schedule();
+        }
+    }
+
+    schedule() {
+        this.timer = setTimeout(() => {
+            this.add(Math.random() < .34);
+            this.schedule();
+        }, 180 + Math.random() * 140);
+    }
+
+    add(heart) {
+        if (this.live.size >= 10) return;
+        // Jitter within free cells so a random burst doesn't pile up in one corner.
+        const columns = this.layer.clientWidth > this.layer.clientHeight ? 6 : 4;
+        const rows = columns === 6 ? 3 : 5;
+        const cells = Array.from({ length: rows * columns }, (_, i) => i).filter(i => !this.live.has(i));
+        const cell = pick(cells);
+        const glyph = document.createElement('span');
+        glyph.className = 'lv-manga-glyph';
+        glyph.lang = 'ja';
+        glyph.dataset.ink = Math.random() < .52 ? 'light' : 'dark';
+        if (!heart && cell % columns > 0 && cell % columns < columns - 1 && Math.random() < .48) {
+            glyph.dataset.horizontal = 'true';
+        }
+        glyph.style.left = (cell % columns + .3 + Math.random() * .4) * 100 / columns + '%';
+        glyph.style.top = (Math.floor(cell / columns) + .42 + Math.random() * .16) * 100 / rows + '%';
+        glyph.style.setProperty('--tilt', (Math.random() * 60 - 30) + 'deg');
+        glyph.style.setProperty('--size', String(.76 + Math.random() * .48));
+        const used = new Set(Array.from(this.layer.children, node => node.textContent));
+        const fresh = mangaWords[this.contact].filter(word => !used.has(word));
+        const word = heart || !fresh.length ? pick(['♡', '♥']) : pick(fresh);
+        for (const char of word) {
+            const letter = document.createElement('span');
+            letter.textContent = char;
+            letter.style.transform = 'rotate(' + (Math.random() * 26 - 13) + 'deg) skewX(-7deg)';
+            glyph.append(letter);
+        }
+        this.layer.append(glyph);
+        this.live.set(cell, setTimeout(() => {
+            glyph.remove();
+            this.live.delete(cell);
+        }, glyphLifetime));
+    }
+}
+
 export class AmbientCanvas {
     constructor(canvas) {
         this.canvas = canvas;

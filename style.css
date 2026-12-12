@@ -205,6 +205,46 @@
 .lv-fx-overlay.lv-fx-red-flash { background: radial-gradient(circle, #c81e3266 0%, #9b1024cc 100%); animation: lv-flash 560ms ease-out; }
 .lv-fx-overlay.lv-fx-fade { background: #0c0910; animation: lv-curtain 740ms ease-in-out; }
 
+/* Lettering stays in screen coordinates, below eyelids and dialogue. */
+.lv-manga {
+    position: absolute;
+    z-index: 2;
+    inset: var(--lv-top-size) 0 calc(var(--lv-bottom-size) + var(--lv-text-height, 0px));
+    pointer-events: none;
+    overflow: hidden;
+    container-type: size;
+}
+.lv-ui-hidden .lv-manga { inset: 0; }
+.lv-manga-glyph {
+    position: absolute;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    width: max-content;
+    color: #141015;
+    --outline: #fffafc;
+    font: 900 clamp(19px, 5vmin, 37px)/.92 "Yuji Syuku", "Klee One", "Yu Gothic", "Noto Sans JP", "Microsoft YaHei", sans-serif;
+    font-size: clamp(15px, min(6.3cqw, 7.5cqh), 38px);
+    -webkit-text-stroke: .14em var(--outline);
+    paint-order: stroke fill;
+    filter: drop-shadow(0 2px 2px #1b0a1d70);
+    animation: lv-manga-pop var(--lv-manga-life) ease-out both;
+}
+.lv-manga-glyph[data-ink="light"] { color: #fffafb; --outline: #171117; }
+.lv-manga-glyph > span { display: block; }
+.lv-manga-glyph[data-horizontal] { flex-direction: row; }
+.lv-manga-glyph[data-horizontal] > span:not(:only-child) { margin-left: -.12em; }
+.lv-manga-glyph[data-horizontal] > span:nth-child(even) { margin-top: .3em; }
+.lv-manga-glyph > span:only-child { font-size: 1.36em; }
+.lv-manga-glyph > span:nth-child(even) { margin-left: .24em; }
+.lv-manga-glyph > span:last-child:not(:first-child) { font-size: .84em; margin-left: .48em; }
+@keyframes lv-manga-pop {
+    0% { opacity: 0; transform: translate(-50%,-36%) rotate(var(--tilt)) scale(.45); }
+    12% { opacity: 1; transform: translate(-50%,-48%) rotate(var(--tilt)) scale(calc(var(--size) * 1.13)); }
+    24%, 72% { opacity: 1; transform: translate(-50%,-50%) rotate(var(--tilt)) scale(var(--size)); }
+    100% { opacity: 0; transform: translate(-50%,-68%) rotate(var(--tilt)) scale(var(--size)); }
+}
+
 /* Camera movement stays behind the dialogue and the controls. */
 .lv-camera, .lv-eyes { position: absolute; inset: 0; pointer-events: none; }
 .lv-camera { isolation: isolate; overflow: hidden; }

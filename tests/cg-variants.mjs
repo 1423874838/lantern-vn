@@ -100,6 +100,30 @@ test('ordinary CG, disabled CG, and an unspecified peak do not create result var
     assert.equal((await direct([{...start,adults:false}, {...oral,photorealistic:true}])).plan.length,0);
 });
 
+test('manga follows the active pair, including before drawing and on backward navigation', async () => {
+    const { at, job } = await direct([start, hold, inside, hold, null, oral, withdraw, outside, hold, oral, null],
+        { pages: [1, 2], adjust(rows) { rows[4].rhythm = 3; rows[10].fx = 'rapid-flash'; } });
+    job.done = {};
+    const expected = ['penetration', 'penetration', 'penetration', null, null, null, null, 'oral', null, null, null, 'oral', null];
+    for (let i = expected.length - 1; i >= 0; i--) assert.equal(at(i).mangaContact ?? null, expected[i], 'page ' + i);
+    const ordinary = await direct([{ needed:true, moment:'key' }, hold, {...start, adults:false}, {...oral, photorealistic:true}]);
+    for (let i = 0; i < 4; i++) assert.equal(ordinary.at(i).mangaContact, undefined);
+});
+
+test('a stage-only direction can cue lettering without creating CG tasks', async () => {
+    const { at, plan } = await direct([null, null, outside, null, null], { enabled: false, pages:[0], adjust(rows) {
+        rows[0].mangaContact = 'oral';
+        rows[1].mangaContact = 'other';
+        rows[2].mangaContact = 'oral';
+        rows[3].transition = true;
+        rows[3].mangaContact = 'penetration';
+    } });
+    assert.equal(plan.length, 0);
+    assert.deepEqual(Array.from({length:6},(_,i)=>at(i).mangaContact ?? null), ['oral','oral',null,null,null,null]);
+    assert.match(composeDecisionPrompt(undefined, true), /mangaContact/);
+    assert.doesNotMatch(composeDecisionPrompt(), /mangaContact/);
+});
+
 test('continuation across replies ignores choices, reuses both images and carries the seed into a later result', async () => {
     const prev = await direct([start]);
     for (const item of prev.plan) prev.job.tags[item.id] = {positive:'pose ' + item.visual.variant};
