@@ -1,5 +1,9 @@
 import { artworkFor, buildImageRequest, buildStory, KINDS, MODELS, SIZE } from './story.js';
-import { createHost, cutoutSprite, demoAssets, demoChat, readImage } from './host.js';
+import { createHost, demoAssets, demoChat, readImage } from './host.js';
+import { bookAt, effectiveCues, makeTags, planReply, previousSpriteId, replySegments, visualState } from './director.js';
+import { filterText } from './preferences.js';
+import { isV5 } from './providers.js';
+import { showSettings } from './settings-ui.js';
 
 const markup = `
 <div class="lv-app">
@@ -10,6 +14,7 @@ const markup = `
             <button type="button" data-action="history">回看</button>
             <button type="button" data-action="library">素材<span class="lv-tool-suffix">库</span></button>
             <button type="button" class="lv-studio-button" data-action="studio"><span aria-hidden="true">✦</span> 生图</button>
+            <button type="button" data-action="settings" aria-label="设置"><span class="lv-settings-word">设置</span><span class="lv-settings-icon" aria-hidden="true">⚙</span></button>
             <button type="button" class="lv-close" data-action="exit" aria-label="返回酒馆" title="返回酒馆（Esc）">×</button>
         </nav>
     </header>
@@ -47,6 +52,7 @@ const markup = `
     <section class="lv-drawer" data-ui="drawer" aria-label="剧场面板" hidden>
         <div class="lv-drawer-head"><h2 data-ui="drawerTitle"></h2><button type="button" class="lv-close" data-action="drawerClose" aria-label="关闭面板">×</button></div>
         <div class="lv-drawer-body" data-ui="historyPane" hidden></div>
+        <div class="lv-drawer-body" data-ui="settingsPane" hidden></div>
         <div class="lv-drawer-body" data-ui="libraryPane" hidden>
             <div class="lv-filter" aria-label="素材分类">
                 <button type="button" data-filter="all" aria-pressed="true">全部</button>
@@ -65,13 +71,12 @@ const markup = `
                 <label class="lv-field" data-ui="actorField" hidden>角色名<input name="actor" maxlength="64" placeholder="与酒馆角色名一致"></label>
                 <label class="lv-field" data-ui="appearanceField">角色外观标签<textarea name="appearance" rows="2" maxlength="1000" placeholder="发色、发型、眼睛、服装。制作差分时保留这些标签。"></textarea></label>
                 <label class="lv-field">画面提示词<textarea name="prompt" rows="3" maxlength="1500" placeholder="用英文标签描述构图、场景、表情或动作"></textarea></label>
-                <button type="button" data-action="suggest" class="lv-inline">从当前台词起草提示词</button>
+                <button type="button" data-action="suggest" class="lv-inline">判定本段并生成标签</button>
                 <details class="lv-advanced"><summary>NovelAI 参数</summary>
                     <label class="lv-field">模型<select name="model"></select></label>
                     <label class="lv-field">负向提示词<textarea name="negative" rows="2" maxlength="1000"></textarea></label>
                     <label class="lv-field">种子<input name="seed" type="number" min="0" max="4294967295" step="1" placeholder="留空随机"></label>
                 </details>
-                <label class="lv-check" data-ui="cutoutField" hidden><input name="cutout" type="checkbox" checked> 生成绿幕并尝试抠为透明 PNG</label>
                 <div class="lv-actions">
                     <button type="submit" class="lv-primary" data-ui="generate">用 NovelAI 生成</button>
                     <button type="button" data-action="import" data-ui="import">导入图片</button>
@@ -89,7 +94,7 @@ const markup = `
     </section>
 </div>`;
 
-const paneTitles = { history: '剧情回看', library: '素材库', studio: 'NovelAI 生图' };
+const paneTitles = { history: '剧情回看', library: '素材库', studio: 'NovelAI 生图', settings: '设置' };
 
 function element(tag, className, text) {
     const node = document.createElement(tag);
@@ -130,12 +135,15 @@ class Theater {
         this.frames = [];
         this.cursor = 0;
         this.cache = [];
+        this.settings = host.preferences();
+        this.settingsTab = 'general';
+        this.lastRegex = '';
         this.filter = 'all';
         this.pending = null;
         this.awaiting = null;
         this.drafts = new Map();
         const form = this.ui.studioForm.elements;
-        for (const [id, name] of Object.entries(MODELS)) form.model.add(new Option(name, id));
+        this.setStudioModel(this.settings.novel.model);
         this.dialog.addEventListener('click', event => this.click(event));
         this.dialog.addEventListener('keydown', event => this.key(event));
         this.dialog.addEventListener('cancel', event => {
@@ -150,7 +158,7 @@ class Theater {
             event.preventDefault();
             void this.generate();
         });
-        form.kind.addEventListener('change', () => this.syncForm());
+        form.kind.addEventListener('change', () => { this.setStudioModel(); this.syncForm(); });
         this.ui.cue.addEventListener('change', () => void this.mutateRoom(room => { room.cues = this.ui.cue.checked; }));
         this.ui.file.addEventListener('change', () => void this.importFile(this.ui.file.files[0]));
         for (const node of [this.ui.sprite, this.ui.background, this.ui.cg]) {
@@ -173,6 +181,7 @@ class Theater {
         this.openPane(null);
         this.host.setPerformancePrompt('');
         clearInterval(this.poll);
+        this.directionRequest?.abort();
         if (standalone) this.announce('此页面是独立演示。接入酒馆后可返回原聊天。');
         else this.dialog.close();
     }
@@ -188,20 +197,51 @@ class Theater {
     library() { return this.demo ? demoAssets : this.host.library(); }
     frame() { return this.frames[this.cursor]; }
 
-    refresh(force = false) {
+    savePreferences(settings) {
+        this.settings = settings;
+        this.host.setPreferences(settings);
+        this.setStudioModel();
+        this.refresh(true);
+    }
+
+    refresh(force = false, filtered = null) {
         if (!this.dialog.open) return;
         const session = this.session();
         const chat = session?.chat ?? [];
         const key = session?.key ?? '';
         const changed = this.keyId !== key;
         const messages = chat.map(item => [item?.mes, item?.name, item?.is_user, item?.is_system, item?.send_date]);
-        const edited = changed || messages.length !== this.cache.length || messages.some((row, i) => row.some((value, j) => value !== this.cache[i]?.[j]));
+        const regexKey = JSON.stringify(this.settings.regex);
+        const same = (left, right) => left.length === right.length && !left.some((row, i) => row.some((value, j) => value !== right[i]?.[j]));
+        const edited = changed || !same(messages, this.cache) || regexKey !== this.lastRegex;
+        if (changed) this.directionRequest?.abort();
+        if (edited && this.settings.regex.some(rule => rule.enabled) && !filtered) {
+            if (this.filtering) return;
+            this.filtering = true;
+            filterText(chat.map(item => item?.is_system ? '' : item?.mes ?? ''), this.settings.regex)
+                .then(values => ({ values }), error => ({ error }))
+                .then(result => {
+                    this.filtering = false;
+                    const live = this.session();
+                    const current = (live?.chat ?? []).map(item => [item?.mes, item?.name, item?.is_user, item?.is_system, item?.send_date]);
+                    if ((live?.key ?? '') === key && JSON.stringify(this.settings.regex) === regexKey && same(messages, current)) this.refresh(force, result);
+                });
+            return;
+        }
         if (edited || force) {
             const previous = this.frame()?.id;
             const latestMessage = this.frames.at(-1)?.message ?? -1;
             const atEnd = this.cursor >= this.frames.length - 1;
             const hadFrames = this.frames.length > 0;
-            this.frames = buildStory(chat);
+            if (edited) {
+                this.filteredChat = filtered?.values
+                    ? chat.map((item, i) => item && ({ ...item, mes: filtered.values[i] }))
+                    : chat;
+                this.regexError = filtered?.error;
+                this.lastRegex = regexKey;
+                if (this.regexError) this.announce(this.regexError.message);
+            }
+            this.frames = buildStory(this.filteredChat ?? chat);
             this.cache = messages;
             if (changed) {
                 const saved = this.drafts.get(key) ?? '';
@@ -210,6 +250,7 @@ class Theater {
                 this.awaiting = null;
                 this.hiddenCg = null;
                 this.keyId = key;
+                this.lastDirected = this.frames.filter(frame => frame.sourceRole === 'actor').at(-1)?.message;
                 let position;
                 try { position = localStorage.getItem(`lantern-vn:${key}`); } catch {}
                 const remembered = this.frames.findIndex(frame => frame.id === position);
@@ -219,7 +260,7 @@ class Theater {
                 const current = this.frames.findIndex(frame => frame.id === previous);
                 this.cursor = current >= 0 ? current : Math.min(this.cursor, Math.max(0, this.frames.length - 1));
                 if (this.awaiting) {
-                    const next = this.frames.findIndex(frame => frame.message >= this.awaiting.from && frame.role !== 'player');
+                    const next = this.frames.findIndex(frame => frame.message >= this.awaiting.from && frame.sourceRole === 'actor');
                     if (next >= 0) {
                         this.cursor = next;
                         this.awaiting = null;
@@ -243,13 +284,114 @@ class Theater {
             }
             this.ui.composer.querySelector('button').disabled = this.host.busy || this.sending || !key;
         }
+        this.observeReply();
+    }
+
+    observeReply() {
+        if (this.demo || this.host.busy || this.directionRequest || this.sending || this.regexError) return;
+        const newest = this.frames.findLast(frame => frame.sourceRole === 'actor');
+        if (!newest || this.lastDirected != null && this.lastDirected >= newest.message) return;
+        if (!this.settings.auto) { this.lastDirected = newest.message; return; }
+        const next = this.frames.find(frame => frame.sourceRole === 'actor' && (this.lastDirected == null || frame.message > this.lastDirected));
+        this.lastDirected = next.message;
+        void this.directReply({ floor: next.message });
+    }
+
+    activeProfile() {
+        const profile = this.settings.profiles.find(item => item.id === this.settings.activeProfile);
+        if (!profile) throw new Error('请先在「设置 → 副 API」保存并选用配置。');
+        return profile;
+    }
+
+    async directReply({ floor = this.frame()?.message, manual = false } = {}) {
+        if (this.demo || this.directionRequest || this.imageRequest || this.host.busy) {
+            if (manual) this.announce('请打开正在游玩的酒馆聊天，并等待当前任务结束。');
+            return;
+        }
+        const session = this.session();
+        if (!session || this.filtering || this.regexError) { this.announce('请先完成正文正则清理。'); return; }
+        const segments = replySegments(this.frames, floor);
+        if (!segments.length) { this.announce('请选中一条角色回复。'); return; }
+        const origin = segments[0].id;
+        const jobKey = origin.replace(/:\d+$/, '');
+        const settings = structuredClone(this.settings);
+        let profile;
+        try { profile = this.activeProfile(); }
+        catch (error) { this.announce(error.message); return; }
+        const controller = new AbortController();
+        const { signal } = controller;
+        this.directionRequest = controller;
+        const complete = (...args) => this.host.complete(profile, ...args);
+        const commit = async job => {
+            signal.throwIfAborted();
+            if (this.session()?.key !== session.key) throw new Error('聊天已切换，已结束本次编排。');
+            const saved = await this.mutateRoom(room => {
+                room.direction ||= {};
+                room.direction[jobKey] = structuredClone(job);
+            });
+            if (!saved) throw new Error('编排进度未写入。可以重新打开当前回复重试。');
+        };
+        let job = structuredClone(session.room.direction?.[jobKey]);
+        try {
+            if (!job) {
+                this.announce(`正在判定 ${segments.length} 段正文的演出变化…`);
+                const previous = visualState(this.frames, origin, session.room.direction);
+                const memory = bookAt(floor, settings.useBook);
+                const plan = await planReply(complete, segments, previous, memory, settings.kinds, signal);
+                job = { plan: plan.map(item => ({ ...item, assetId: crypto.randomUUID() })), done: {}, tags: {}, complete: plan.length === 0 };
+                await commit(job);
+                if (!plan.length) { this.announce('本回复没有需要更新的立绘、场景或 CG。'); return; }
+            } else if (job.complete) {
+                if (manual) this.announce('本回复已编排完成。');
+                return;
+            }
+            const memory = bookAt(floor, settings.useBook);
+            for (const [i, item] of job.plan.entries()) {
+                signal.throwIfAborted();
+                if (job.done[item.id]) continue;
+                const existing = this.host.library().find(asset => asset.id === item.assetId);
+                if (!existing) {
+                    const segment = segments.find(value => value.id === item.frame);
+                    if (!segment) throw new Error('正文分段已变化，请保持原来的正则设置后重试。');
+                    const kind = item.kind;
+                    this.announce(`正在生成${KINDS[kind]}（${i + 1}/${job.plan.length}）…`);
+                    const priorId = kind === 'sprite' ? previousSpriteId(this.frames, item, this.session()?.room ?? {}) : null;
+                    const prior = this.host.library().find(asset => asset.id === priorId)?.recipe;
+                    if (!job.tags[item.id]) {
+                        const priorSprite = prior ? { appearance: prior.appearance?.slice(0, 1000), tags: prior.prompt?.slice(0, 1500) } : null;
+                        const tags = await makeTags(complete, settings.templates[kind], item, segment, memory, signal, priorSprite);
+                        job.tags[item.id] = { ...tags, seed: prior?.seed ?? crypto.getRandomValues(new Uint32Array(1))[0] };
+                        await commit(job);
+                    }
+                    const tags = job.tags[item.id];
+                    const label = (item.visual.moment || item.visual.location || [item.visual.actor, item.visual.expression || item.visual.action || item.visual.outfit].join(' · ')).slice(0, 64);
+                    const model = kind === 'sprite' ? settings.novel.spriteModel : settings.novel.model;
+                    const recipe = { kind, label, actor: item.visual.actor || '', prompt: tags.positive, negative: tags.negative, seed: tags.seed, model };
+                    const payload = buildImageRequest(recipe, settings.novel);
+                    const image = await this.host.generate(payload, signal);
+                    signal.throwIfAborted();
+                    const url = await this.host.saveImage(image, signal);
+                    signal.throwIfAborted();
+                    this.host.addAsset({ id: item.assetId, kind, label, actor: recipe.actor, url, recipe });
+                }
+                job.done[item.id] = item.assetId;
+                job.complete = Object.keys(job.done).length === job.plan.length;
+                await commit(job);
+            }
+            this.announce(`已应用 ${job.plan.length} 项演出素材。`);
+        } catch (error) {
+            this.announce(signal.aborted ? '已取消编排，已保存的素材可继续使用。' : error.message || '编排失败。');
+        } finally {
+            this.directionRequest = null;
+            this.paint();
+        }
     }
 
     paint() {
         const frame = this.frame();
         const session = this.session();
         const assets = this.library();
-        const art = artworkFor(frame, session?.room ?? {}, assets);
+        const art = artworkFor(frame, session?.room ?? {}, assets, effectiveCues(this.frames, this.cursor, session?.room.direction));
         if (this.hiddenCg === frame?.id) art.cg = null;
         const shown = art.cg || art.background;
         showImage(this.ui.background, art.background);
@@ -298,7 +440,7 @@ class Theater {
             this.setAuto(false);
             return;
         }
-        this.autoTimer = setTimeout(() => this.jump(this.cursor + 1), Math.min(9500, 1900 + 68 * this.frame().text.length));
+        this.autoTimer = setTimeout(() => this.jump(this.cursor + 1), Math.min(16000, this.settings.autoplayMs + 68 * this.frame().text.length));
     }
 
     announce(message) {
@@ -392,6 +534,7 @@ class Theater {
             if (name === 'history') this.renderHistory();
             if (name === 'library') this.renderLibrary();
             if (name === 'studio') this.syncForm();
+            if (name === 'settings') showSettings(this.ui.settingsPane, this, this.settingsTab);
             if (previous !== name) this.ui.drawer.querySelector('[data-action="drawerClose"]').focus();
         } else if (previous) this.drawerReturn?.focus();
         this.queueAuto();
@@ -504,8 +647,16 @@ class Theater {
     values() {
         const values = Object.fromEntries(new FormData(this.ui.studioForm));
         for (const name of ['label', 'actor', 'prompt', 'appearance', 'negative']) values[name] = values[name].trim();
-        values.cutout = values.kind === 'sprite' && this.ui.studioForm.elements.cutout.checked;
         return values;
+    }
+
+    setStudioModel(preferred) {
+        const form = this.ui.studioForm.elements;
+        const sprite = form.kind.value === 'sprite';
+        const supported = Object.entries(MODELS).filter(([id]) => !sprite || isV5(id));
+        form.model.replaceChildren(...supported.map(([id, name]) => new Option(name, id)));
+        form.model.value = supported.some(([id]) => id === preferred) ? preferred
+            : sprite ? this.settings.novel.spriteModel : this.settings.novel.model;
     }
 
     syncForm() {
@@ -514,7 +665,6 @@ class Theater {
         const sprite = kind === 'sprite';
         this.ui.actorField.hidden = !sprite;
         this.ui.appearanceField.hidden = kind === 'background';
-        this.ui.cutoutField.hidden = !sprite;
         if (sprite && !form.actor.value) form.actor.value = this.frame()?.actor || this.session()?.actor || '';
         const canWrite = !this.demo && this.host.ready;
         const working = !!this.imageRequest || this.saving || this.suggesting;
@@ -523,7 +673,7 @@ class Theater {
         this.ui.studioPane.querySelector('[data-action="suggest"]').disabled = !canWrite || working || !this.frame();
         this.ui.cancelImage.hidden = !this.imageRequest;
         if (!canWrite) this.ui.studioHelp.textContent = '演示素材已内置。进入酒馆聊天后可导入图片或使用 NovelAI 生图。';
-        else this.ui.studioHelp.textContent = `${SIZE[kind].join(' × ')} · 单张生成。读取酒馆已保存的 NovelAI 密钥，生成可能消耗 Anlas。`;
+        else this.ui.studioHelp.textContent = `${(this.settings.novel.sizes[kind] || SIZE[kind]).join(' × ')} · ${sprite ? 'V5 原生透明底。' : '单张生成。'}生成可能消耗 Anlas。`;
         this.renderPending();
     }
 
@@ -533,7 +683,7 @@ class Theater {
         for (const name of ['kind', 'actor', 'appearance', 'prompt', 'negative', 'model', 'seed']) {
             if (values[name] != null) form[name].value = values[name];
         }
-        form.cutout.checked = values.cutout;
+        this.setStudioModel(values.model);
         form.label.value = '';
         this.openPane('studio');
         form.label.focus();
@@ -549,9 +699,21 @@ class Theater {
         const key = this.keyId;
         const kind = form.kind.value;
         try {
-            const text = this.frames.slice(Math.max(0, this.cursor - 2), this.cursor + 1).map(item => `${item.speaker}：${item.text}`).join('\n');
-            const proposal = await this.host.suggest(kind, text);
-            if (this.keyId === key && form.kind.value === kind && form.prompt.value === original) form.prompt.value = proposal;
+            if (this.regexError || this.filtering) throw new Error('请先完成正文正则清理。');
+            const segments = replySegments(this.frames, frame.message);
+            const segment = segments.find(item => item.frames.includes(frame.id));
+            if (!segment) throw new Error('请定位到角色回复中的一段正文。');
+            const profile = this.activeProfile();
+            const complete = (...args) => this.host.complete(profile, ...args);
+            const memory = bookAt(frame.message, this.settings.useBook);
+            const previous = visualState(this.frames, segment.id, this.session()?.room.direction);
+            const plan = await planReply(complete, [segment], previous, memory, { [kind]: true });
+            if (!plan.length) { this.announce('这一段没有需要生成的同类画面。'); return; }
+            const tags = await makeTags(complete, this.settings.templates[kind], plan[0], segment, memory);
+            if (this.keyId === key && form.kind.value === kind && form.prompt.value === original) {
+                form.prompt.value = tags.positive;
+                form.negative.value = tags.negative;
+            }
         } catch (error) {
             this.announce(error.message);
         } finally {
@@ -565,18 +727,17 @@ class Theater {
         const values = this.values();
         if (!values.label) { this.announce('请填写素材名。'); return; }
         let payload;
-        try { payload = buildImageRequest(values); }
+        try { payload = buildImageRequest(values, this.settings.novel); }
         catch (error) { this.announce(error.message); return; }
         const controller = new AbortController();
         this.imageRequest = controller;
         this.syncForm();
         this.announce('正在请求 NovelAI 生成图片…');
         try {
-            const image = await this.host.generate(payload, controller.signal);
-            const { dataUrl, keyed } = values.cutout ? await cutoutSprite(image) : { dataUrl: image, keyed: false };
+            const dataUrl = await this.host.generate(payload, controller.signal);
             controller.signal.throwIfAborted();
             const recipe = { ...values, seed: payload.seed };
-            this.pending = { dataUrl, recipe, keyed, values };
+            this.pending = { dataUrl, recipe, values, transparent: payload.transparent };
             this.announce('已生成，请预览后保存。');
         } catch (error) {
             this.announce(controller.signal.aborted ? '已取消等待。' : error.message || '生图失败。');
@@ -610,7 +771,7 @@ class Theater {
             return;
         }
         if (this.ui.resultImage.getAttribute('src') !== pending.dataUrl) this.ui.resultImage.src = pending.dataUrl;
-        const extra = pending.recipe?.cutout ? (pending.keyed ? ' · 已尝试抠图' : ' · 绿幕不足，保留原图') : '';
+        const extra = pending.transparent ? ' · V5 透明底请求' : '';
         this.ui.resultInfo.textContent = pending.recipe ? `种子 ${pending.recipe.seed}${extra}` : pending.values.label;
         this.ui.save.disabled = this.saving || this.demo;
     }

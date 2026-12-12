@@ -1,0 +1,205 @@
+import { KINDS, MODELS } from './story.js';
+import { apiEndpoint, DEFAULT_TEMPLATES, filterText, readKey, remembersKey, SAMPLERS, saveKey, SCHEDULES, validateRegex } from './preferences.js';
+import { isV5 } from './providers.js';
+
+const sections = { general: '演出', regex: '正则', novel: 'NovelAI', api: '副 API', templates: '生图提示词' };
+
+function node(tag, text) {
+    const element = document.createElement(tag);
+    if (text) element.textContent = text;
+    return element;
+}
+
+export function showSettings(container, theater, selected = 'general') {
+    theater.settingsTab = selected;
+    const prefs = theater.settings;
+    const tabs = node('nav');
+    tabs.className = 'lv-filter lv-settings-tabs';
+    const form = node('form');
+    form.className = 'lv-settings-form';
+    for (const [id, title] of Object.entries(sections)) {
+        const tab = node('button', title);
+        tab.type = 'button';
+        tab.setAttribute('aria-pressed', String(selected === id));
+        tab.onclick = () => showSettings(container, theater, id);
+        tabs.append(tab);
+    }
+    container.replaceChildren(tabs, form);
+
+    function add(label, type, value, config = {}) {
+        const wrap = node('label');
+        wrap.className = type === 'checkbox' ? 'lv-check' : 'lv-field';
+        const input = node(type === 'textarea' || type === 'select' ? type : 'input');
+        if (input.tagName === 'INPUT') input.type = type;
+        if (config.options) for (const [id, title] of Object.entries(config.options)) input.add(new Option(title, id));
+        if (type === 'checkbox') input.checked = !!value;
+        else input.value = value ?? '';
+        for (const [key, val] of Object.entries(config)) if (key !== 'options') input[key] = val;
+        wrap.append(...(type === 'checkbox' ? [input, node('span', label)] : [node('span', label), input]));
+        form.append(wrap);
+        return input;
+    }
+
+    function help(message) {
+        const p = node('p', message);
+        p.className = 'lv-help';
+        form.append(p);
+        return p;
+    }
+    function action(label, click) {
+        const button = node('button', label);
+        button.type = 'button';
+        button.onclick = click;
+        form.append(button);
+        return button;
+    }
+    function save(callback) {
+        const button = node('button', '保存设置');
+        button.type = 'submit';
+        button.className = 'lv-primary';
+        form.append(button);
+        form.onsubmit = event => {
+            event.preventDefault();
+            try {
+                const next = structuredClone(theater.settings);
+                callback(next);
+                theater.savePreferences(next);
+                showSettings(container, theater, selected);
+                theater.announce('设置已保存。');
+            } catch (error) { theater.announce(error.message); }
+        };
+    }
+
+    if (selected === 'general') {
+        const auto = add('自动编排新回复并生图', 'checkbox', prefs.auto);
+        const useBook = add('读取柏宝书的人物和场景资料', 'checkbox', prefs.useBook);
+        const speed = add('自动播放基础停留时间（毫秒）', 'number', prefs.autoplayMs, { min: 500, max: 10000, step: 100, required: true });
+        const kindFields = Object.fromEntries(Object.entries(KINDS).map(([key, label]) => [key, add(`编排时生成${label}`, 'checkbox', prefs.kinds[key])]));
+        help('自动编排只处理剧场打开后收到的完整回复。手动编排处理当前回复。发生变化的项目才请求生图，可能消耗 Anlas。');
+        action('编排当前回复', () => void theater.directReply({ manual: true })).disabled = theater.demo;
+        action('取消当前编排', () => theater.directionRequest?.abort());
+        save(next => {
+            next.auto = auto.checked;
+            next.useBook = useBook.checked;
+            next.autoplayMs = speed.valueAsNumber;
+            next.kinds = Object.fromEntries(Object.entries(kindFields).map(([key, input]) => [key, input.checked]));
+        });
+    } else if (selected === 'regex') {
+        const drafts = structuredClone(prefs.regex);
+        const list = node('div');
+        list.className = 'lv-regex-list';
+        form.append(list);
+        function render() {
+            list.replaceChildren(...drafts.map((rule, index) => {
+                const row = node('div');
+                row.className = 'lv-regex-row';
+                const field = (name, value, property) => {
+                    const label = node('label', name);
+                    const input = node('input');
+                    input.value = value;
+                    input.maxLength = property === 'flags' ? 7 : 1000;
+                    input.oninput = () => { rule[property] = input.value; };
+                    label.append(input);
+                    return label;
+                };
+                const enabled = node('input');
+                enabled.type = 'checkbox';
+                enabled.checked = rule.enabled;
+                enabled.setAttribute('aria-label', `启用规则 ${index + 1}`);
+                enabled.onchange = () => { rule.enabled = enabled.checked; };
+                const remove = node('button', '移除');
+                remove.type = 'button';
+                remove.onclick = () => { drafts.splice(index, 1); render(); };
+                row.append(enabled, field('表达式', rule.pattern, 'pattern'), field('标志', rule.flags, 'flags'),
+                    field('替换文本', rule.replacement, 'replacement'), remove);
+                return row;
+            }));
+        }
+        render();
+        action('添加规则', () => {
+            if (drafts.length >= 30) return;
+            drafts.push({ enabled: true, pattern: '', flags: 'g', replacement: '' });
+            render();
+            list.lastElementChild.querySelector('input:not([type=checkbox])').focus();
+        });
+        help('按列表顺序清理剧场正文，替换文本留空即删除。输入表达式本身，无需两侧斜杠。酒馆原消息不变。');
+        const sample = add('测试正文', 'textarea', '', { rows: 3, maxLength: 10000 });
+        const sampleResult = node('pre');
+        sampleResult.className = 'lv-sample';
+        function validate() { drafts.forEach(rule => validateRegex(rule.pattern, rule.flags)); }
+        action('测试正则', async () => {
+            try {
+                validate();
+                const [result] = await filterText([sample.value], drafts);
+                sampleResult.textContent = result || '（空）';
+            } catch (error) { sampleResult.textContent = error.message; }
+        });
+        form.append(sampleResult);
+        save(next => { validate(); next.regex = drafts; });
+    } else if (selected === 'novel') {
+        const options = prefs.novel;
+        const positive = add('固定正面提示词', 'textarea', options.positive, { rows: 3, maxLength: 2500 });
+        const negative = add('固定负面提示词', 'textarea', options.negative, { rows: 3, maxLength: 2500 });
+        const model = add('背景和 CG 默认模型', 'select', options.model, { options: MODELS });
+        const spriteModel = add('立绘模型（V5 原生透明底）', 'select', options.spriteModel, { options: Object.fromEntries(Object.entries(MODELS).filter(([id]) => isV5(id))) });
+        const sampler = add('采样器', 'select', options.sampler, { options: SAMPLERS });
+        const scheduler = add('噪声调度（V5 固定 Karras）', 'select', options.scheduler, { options: Object.fromEntries(SCHEDULES.map(id => [id, id])) });
+        const steps = add('步数', 'number', options.steps, { min: 1, max: 50, required: true });
+        const scale = add('提示词引导强度', 'number', options.scale, { min: 1, max: 10, step: 0.1, required: true });
+        const sizes = Object.fromEntries(Object.entries(KINDS).map(([kind, label]) => [kind, ['宽', '高'].map((axis, i) =>
+            add(`${label}${axis}度`, 'number', options.sizes[kind][i], { min: 64, max: 2048, step: 64, required: true }))]));
+        const key = add('NovelAI V5 Key', 'password', readKey('novelai'), { maxLength: 500, autocomplete: 'off' });
+        const remember = add('在当前设备记住 NovelAI Key', 'checkbox', remembersKey('novelai'));
+        help('V5 通过酒馆代理连接 NovelAI。V4.5 及以下使用酒馆内置图像生成的密钥。未勾选记住时，V5 Key 仅在当前会话可用。');
+        save(next => {
+            const dimensions = Object.fromEntries(Object.entries(sizes).map(([kind, fields]) => [kind, fields.map(field => field.valueAsNumber)]));
+            for (const [kind, [width, height]] of Object.entries(dimensions)) if (width * height > 3145728) throw new Error(`${KINDS[kind]}的总像素不能超过 3,145,728。`);
+            saveKey('novelai', key.value.trim(), remember.checked);
+            next.novel = { positive: positive.value.trim(), negative: negative.value.trim(), model: model.value, spriteModel: spriteModel.value,
+                sampler: sampler.value, scheduler: scheduler.value, steps: steps.valueAsNumber, scale: scale.valueAsNumber, sizes: dimensions };
+        });
+    } else if (selected === 'api') {
+        const active = prefs.profiles.find(profile => profile.id === prefs.activeProfile);
+        const selector = add('副 API 配置', 'select', active?.id ?? '', { options: { '': '新建配置', ...Object.fromEntries(prefs.profiles.map(p => [p.id, p.name])) } });
+        const existing = prefs.profiles.find(p => p.id === selector.value);
+        selector.onchange = () => {
+            theater.savePreferences({ ...prefs, activeProfile: selector.value });
+            showSettings(container, theater, selected);
+        };
+        const name = add('配置名', 'text', existing?.name, { maxLength: 60, required: true });
+        const endpoint = add('OpenAI 兼容地址', 'text', existing?.endpoint, { placeholder: 'https://example.com/v1', maxLength: 300, required: true });
+        const model = add('模型 ID', 'text', existing?.model, { maxLength: 160, required: true });
+        const key = add('API Key', 'password', existing ? readKey(existing.id) : '', { maxLength: 1000, autocomplete: 'off' });
+        const remember = add('在当前设备记住副 API Key', 'checkbox', existing && remembersKey(existing.id));
+        help('副 API 接收清理后的剧情和选定的视觉资料。只在测试或编排时发出请求，密钥不会存进酒馆设置。');
+        action('测试连接', async () => {
+            if (!form.reportValidity()) return;
+            try {
+                await theater.host.complete({ endpoint: endpoint.value.trim(), model: model.value.trim() }, 'Return only OK.', { test: true }, null, { key: key.value.trim(), maxTokens: 16 });
+                theater.announce('副 API 已返回响应。');
+            } catch (error) { theater.announce(error.message); }
+        });
+        action('移除此配置', () => {
+            if (!existing) return;
+            saveKey(existing.id, '', false);
+            theater.savePreferences({ ...prefs, activeProfile: '', profiles: prefs.profiles.filter(profile => profile.id !== existing.id) });
+            showSettings(container, theater, selected);
+        }).disabled = !existing;
+        save(next => {
+            const id = existing?.id || crypto.randomUUID();
+            const value = { id, name: name.value.trim(), endpoint: endpoint.value.trim(), model: model.value.trim() };
+            if (!value.name || !value.model) throw new Error('请填写配置名和模型 ID。');
+            apiEndpoint(value.endpoint);
+            saveKey(id, key.value.trim(), remember.checked);
+            next.profiles = [...next.profiles.filter(profile => profile.id !== id), value];
+            next.activeProfile = id;
+        });
+    } else {
+        const prompts = Object.fromEntries(Object.entries(KINDS).map(([kind, label]) => [kind, add(`${label}提示词`, 'textarea', prefs.templates[kind], { rows: 7, required: true, maxLength: 10000 })]));
+        help('这三项分别指导副 API 编译已通过判定的项目，输出正面与负面英文图像标签。');
+        action('载入默认提示词', () => Object.entries(prompts).forEach(([kind, field]) => { field.value = DEFAULT_TEMPLATES[kind]; }));
+        save(next => {
+            next.templates = Object.fromEntries(Object.entries(prompts).map(([kind, field]) => [kind, field.value.trim() || DEFAULT_TEMPLATES[kind]]));
+        });
+    }
+}
