@@ -1,5 +1,5 @@
 import { KINDS, MODELS } from './story.js';
-import { apiEndpoint, DEFAULT_TEMPLATES, filterText, readKey, remembersKey, SAMPLERS, saveKey, SCHEDULES, validateRegex } from './preferences.js';
+import { apiEndpoint, composeDecisionPrompt, composeTagPrompt, DEFAULT_TEMPLATES, DIRECTOR_GUIDE, filterText, readKey, remembersKey, SAMPLERS, saveKey, SCHEDULES, TAG_WRITING_GUIDE, validateRegex } from './preferences.js';
 import { isV5 } from './providers.js';
 
 const sections = { general: '演出', regex: '正则', novel: 'NovelAI', api: '副 API', templates: '生图提示词' };
@@ -195,10 +195,38 @@ export function showSettings(container, theater, selected = 'general') {
             next.activeProfile = id;
         });
     } else {
+        const decision = add('副 API · 逐段判定指导词', 'textarea', prefs.directorGuide, { rows: 8, required: true, maxLength: 10000 });
+        const common = add('副 API · 三类生图共用写法', 'textarea', prefs.tagGuide, { rows: 6, required: true, maxLength: 10000 });
         const prompts = Object.fromEntries(Object.entries(KINDS).map(([kind, label]) => [kind, add(`${label}提示词`, 'textarea', prefs.templates[kind], { rows: 7, required: true, maxLength: 10000 })]));
-        help('这三项分别指导副 API 编译已通过判定的项目，输出正面与负面英文图像标签。');
-        action('载入默认提示词', () => Object.entries(prompts).forEach(([kind, field]) => { field.value = DEFAULT_TEMPLATES[kind]; }));
+        help('判定请求使用逐段判定指导词。生图标签请求使用对应素材提示词和共用写法。下方可展开查看实际发送的系统提示词（包含 JSON 输出格式）。');
+        const preview = node('details');
+        preview.className = 'lv-advanced lv-prompt-preview';
+        preview.append(node('summary', '预览发给副 API 的系统提示词'));
+        const target = node('select');
+        target.setAttribute('aria-label', '预览请求类型');
+        for (const [id, name] of Object.entries({ decision: '逐段判定', ...KINDS })) target.add(new Option(name, id));
+        const output = node('textarea');
+        output.setAttribute('aria-label', '完整系统提示词');
+        output.readOnly = true;
+        output.rows = 12;
+        const refresh = () => {
+            output.value = target.value === 'decision' ? composeDecisionPrompt(decision.value.trim())
+                : composeTagPrompt(prompts[target.value].value.trim(), common.value.trim());
+        };
+        for (const field of [decision, common, ...Object.values(prompts)]) field.addEventListener('input', refresh);
+        target.addEventListener('change', refresh);
+        preview.append(target, output);
+        form.append(preview);
+        refresh();
+        action('载入新版默认提示词', () => {
+            decision.value = DIRECTOR_GUIDE;
+            common.value = TAG_WRITING_GUIDE;
+            for (const [kind, field] of Object.entries(prompts)) field.value = DEFAULT_TEMPLATES[kind];
+            refresh();
+        });
         save(next => {
+            next.directorGuide = decision.value.trim() || DIRECTOR_GUIDE;
+            next.tagGuide = common.value.trim() || TAG_WRITING_GUIDE;
             next.templates = Object.fromEntries(Object.entries(prompts).map(([kind, field]) => [kind, field.value.trim() || DEFAULT_TEMPLATES[kind]]));
         });
     }

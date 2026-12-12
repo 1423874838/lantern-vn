@@ -14,24 +14,32 @@ export const DEMO_ACTOR = '林汐';
 
 const cuePattern = /\[\[(bg|background|sprite|cg)\s*:\s*([^\]\r\n]{1,100})\]\]/gi;
 
-function splitBeats(text) {
+function splitBeats(text, speakers = new Map()) {
     const paragraphs = text.split(/\n+/).map(line => line.trim()).filter(Boolean);
     const beats = [];
     for (const [segment, paragraph] of paragraphs.entries()) {
+        const labelled = /^(?:\*\*)?([^：:\r\n*]{1,40})[：:](?:\*\*)?\s*/u.exec(paragraph);
+        const label = normalizeLabel(labelled?.[1]);
+        const narrator = ['旁白', 'narrator', 'narration'].includes(label);
+        const speaker = speakers.get(label);
+        let spoken = narrator || speaker ? paragraph.slice(labelled[0].length) : paragraph;
+        const wrapped = /^\*[^*]+\*$/s.test(spoken) || /^（[^）]+）$/s.test(spoken);
+        if (wrapped) spoken = spoken.slice(1, -1);
+        const append = value => beats.push({ text: value.trim(), segment, narration: narrator || wrapped, speaker });
         let current = '';
-        const sentences = paragraph.match(/.+?(?:[。！？!?…]+[”’」』】]*|\.\s+|$)/gu) || [paragraph];
+        const sentences = spoken.match(/.+?(?:[。！？!?…]+[”’」』】]*|\.\s+|$)/gu) || [spoken];
         for (const sentence of sentences) {
             if (current && current.length + sentence.length > 120) {
-                beats.push({ text: current.trim(), segment });
+                append(current);
                 current = '';
             }
             current += sentence;
             if (current.length >= 65 || /[”’」』]$/u.test(current) && /^[“「『]/u.test(current.trim())) {
-                beats.push({ text: current.trim(), segment });
+                append(current);
                 current = '';
             }
         }
-        if (current.trim()) beats.push({ text: current.trim(), segment });
+        if (current.trim()) append(current);
     }
     return beats;
 }
@@ -47,9 +55,11 @@ export function normalizeLabel(name) {
     return String(name ?? '').normalize('NFKC').trim().toLowerCase();
 }
 
-export function buildStory(messages) {
+export function buildStory(messages, otherActors = []) {
     const frames = [];
     const repeats = new Map();
+    const speakers = new Map([...messages.filter(item => item && !item.is_user).map(item => item.name), ...otherActors]
+        .filter(Boolean).map(name => [normalizeLabel(name), name]));
     let recentSpeaker = '';
     let background;
     let sprite;
@@ -70,24 +80,20 @@ export function buildStory(messages) {
             const clean = segment.replace(/!\[.*?\]\([^\r\n]*?\)/g, '').replace(/<br\s*\/?>/gi, '\n')
                 .replace(/<\/?(?:em|strong|b|i|span|p|div|small|q)(?:\s[^>]*?)?>/gi, '')
                 .replace(/(^|\s)(?:#{1,6}|>)\s+/gm, '$1').trim();
-            const beats = splitBeats(clean);
-            for (const { text: beat, segment } of beats) {
-                let narration = false;
-                let display = beat;
-                if (/^\*[^*]+\*$/s.test(beat) || /^（[^）]+）$/s.test(beat)) {
-                    narration = true;
-                    display = beat.slice(1, -1);
-                }
+            const beats = splitBeats(clean, role === 'actor' ? speakers : undefined);
+            for (const { text: beat, segment, narration, speaker: identified } of beats) {
+                const castSpeaker = identified || speaker;
+                const isNarration = narration || ['旁白', 'narrator', 'narration'].includes(normalizeLabel(castSpeaker));
                 frames.push({
-                    id: `${key}-${occurrence}:${part++}`, message, segment: segmentOffset + segment, speaker: narration ? '旁白' : speaker,
-                    role: narration ? 'narration' : role, sourceRole: role, actor: recentSpeaker,
-                    text: display.replace(/\*\*([^*]+)\*\*|__([^_]+)__/g, '$1$2'),
-                    background, sprite, cg,
+                    id: `${key}-${occurrence}:${part++}`, message, segment: segmentOffset + segment, speaker: isNarration ? '旁白' : castSpeaker,
+                    role: isNarration ? 'narration' : role, sourceRole: role, actor: isNarration || role === 'player' ? recentSpeaker : castSpeaker,
+                    text: beat.replace(/\*\*([^*]+)\*\*|__([^_]+)__/g, '$1$2'),
+                    background, sprite: identified && identified !== recentSpeaker ? undefined : sprite, cg,
                 });
             }
             if (beats.length) segmentOffset += beats.at(-1).segment + 1;
         }
-        if (role === 'actor' && recentSpeaker !== speaker) {
+        if (role === 'actor' && recentSpeaker !== speaker && !['旁白', 'narrator', 'narration'].includes(normalizeLabel(speaker))) {
             recentSpeaker = speaker;
             sprite = undefined;
         }
@@ -135,10 +141,10 @@ export function buildImageRequest(values, settings = {}) {
     if (!prompt?.trim()) throw new Error('请填写画面提示词。');
     const transparent = kind === 'sprite' && model.startsWith('nai-diffusion-5-');
     const hints = {
-        sprite: ['solo, visual novel character sprite, centered, cowboy shot, front view',
+        sprite: ['solo, visual novel character sprite',
             transparent ? 'transparent background, has alpha, no floor, no cast shadow' : 'simple background'],
-        background: ['visual novel background, scenery, establishing shot, no humans'],
-        cg: ['visual novel cg, cinematic composition, expressive lighting'],
+        background: ['visual novel background, scenery, no humans'],
+        cg: ['visual novel cg'],
     };
     const [width, height] = settings.sizes?.[kind] ?? SIZE[kind];
     if (![width, height].every(n => Number.isInteger(n) && n >= 64 && n <= 2048 && n % 64 === 0) || width * height > 3145728) {

@@ -1,6 +1,6 @@
 import { artworkFor, buildImageRequest, buildStory, KINDS, MODELS, SIZE } from './story.js';
 import { createHost, demoAssets, demoChat, readImage } from './host.js';
-import { bookAt, effectiveCues, makeTags, planReply, previousSpriteId, replySegments, visualState } from './director.js';
+import { bookAt, describeVisual, effectiveCues, makeTags, planReply, previousSpriteId, replySegments, reusableAsset, reuseCatalog, stageSprites, VISUAL_FIELDS, visualState } from './director.js';
 import { filterText } from './preferences.js';
 import { isV5 } from './providers.js';
 import { showSettings } from './settings-ui.js';
@@ -21,7 +21,7 @@ const markup = `
     <main class="lv-stage" aria-label="演出舞台">
         <img class="lv-background" data-ui="background" alt="" hidden>
         <div class="lv-light"></div>
-        <img class="lv-sprite" data-ui="sprite" alt="" hidden>
+        <div class="lv-cast" data-ui="cast" aria-hidden="true"></div>
         <img class="lv-cg" data-ui="cg" alt="" hidden>
         <div class="lv-vignette"></div>
         <div class="lv-scene"><span class="lv-live-dot"></span><span data-ui="scene"></span></div>
@@ -62,6 +62,7 @@ const markup = `
             </div>
             <label class="lv-check"><input type="checkbox" data-ui="cue"> 本聊天启用模型演出标记</label>
             <button type="button" class="lv-inline" data-action="clearScene" data-ui="clearScene" hidden>清除此幕的手动素材</button>
+            <div data-ui="reusePanel" hidden></div>
             <div class="lv-gallery" data-ui="gallery"></div>
         </div>
         <div class="lv-drawer-body" data-ui="studioPane" hidden>
@@ -142,6 +143,7 @@ class Theater {
         this.pending = null;
         this.awaiting = null;
         this.drafts = new Map();
+        this.spriteNodes = new Map();
         const form = this.ui.studioForm.elements;
         this.setStudioModel(this.settings.novel.model);
         this.dialog.addEventListener('click', event => this.click(event));
@@ -161,7 +163,7 @@ class Theater {
         form.kind.addEventListener('change', () => { this.setStudioModel(); this.syncForm(); });
         this.ui.cue.addEventListener('change', () => void this.mutateRoom(room => { room.cues = this.ui.cue.checked; }));
         this.ui.file.addEventListener('change', () => void this.importFile(this.ui.file.files[0]));
-        for (const node of [this.ui.sprite, this.ui.background, this.ui.cg]) {
+        for (const node of [this.ui.background, this.ui.cg]) {
             node.addEventListener('error', () => { node.hidden = true; });
         }
     }
@@ -241,7 +243,7 @@ class Theater {
                 this.lastRegex = regexKey;
                 if (this.regexError) this.announce(this.regexError.message);
             }
-            this.frames = buildStory(this.filteredChat ?? chat);
+            this.frames = buildStory(this.filteredChat ?? chat, this.library().filter(asset => asset.kind === 'sprite').map(asset => asset.actor));
             this.cache = messages;
             if (changed) {
                 const saved = this.drafts.get(key) ?? '';
@@ -337,8 +339,9 @@ class Theater {
                 this.announce(`正在判定 ${segments.length} 段正文的演出变化…`);
                 const previous = visualState(this.frames, origin, session.room.direction);
                 const memory = bookAt(floor, settings.useBook);
-                const plan = await planReply(complete, segments, previous, memory, settings.kinds, signal);
-                job = { plan: plan.map(item => ({ ...item, assetId: crypto.randomUUID() })), done: {}, tags: {}, complete: plan.length === 0 };
+                const reusable = reuseCatalog(this.host.library(), session.room.direction);
+                const plan = await planReply(complete, segments, previous, memory, settings.kinds, signal, { guide: settings.directorGuide, reusable });
+                job = { plan: plan.map(item => ({ ...item, assetId: crypto.randomUUID() })), done: {}, reused: [], tags: {}, complete: plan.length === 0 };
                 await commit(job);
                 if (!plan.length) { this.announce('本回复没有需要更新的立绘、场景或 CG。'); return; }
             } else if (job.complete) {
@@ -349,8 +352,15 @@ class Theater {
             for (const [i, item] of job.plan.entries()) {
                 signal.throwIfAborted();
                 if (job.done[item.id]) continue;
-                const existing = this.host.library().find(asset => asset.id === item.assetId);
-                if (!existing) {
+                const library = this.host.library();
+                const cached = reusableAsset(item, reuseCatalog(library, this.session()?.room.direction));
+                const candidate = library.find(asset => asset.id === cached);
+                let assetId = library.find(asset => asset.id === item.assetId)?.id;
+                if (!assetId && candidate && await this.host.hasImage(candidate.url, signal)) {
+                    assetId = candidate.id;
+                    (job.reused ||= []).push(item.id);
+                }
+                if (!assetId) {
                     const segment = segments.find(value => value.id === item.frame);
                     if (!segment) throw new Error('正文分段已变化，请保持原来的正则设置后重试。');
                     const kind = item.kind;
@@ -359,7 +369,7 @@ class Theater {
                     const prior = this.host.library().find(asset => asset.id === priorId)?.recipe;
                     if (!job.tags[item.id]) {
                         const priorSprite = prior ? { appearance: prior.appearance?.slice(0, 1000), tags: prior.prompt?.slice(0, 1500) } : null;
-                        const tags = await makeTags(complete, settings.templates[kind], item, segment, memory, signal, priorSprite);
+                        const tags = await makeTags(complete, settings.templates[kind], item, segment, memory, signal, priorSprite, settings.tagGuide);
                         job.tags[item.id] = { ...tags, seed: prior?.seed ?? crypto.getRandomValues(new Uint32Array(1))[0] };
                         await commit(job);
                     }
@@ -372,13 +382,17 @@ class Theater {
                     signal.throwIfAborted();
                     const url = await this.host.saveImage(image, signal);
                     signal.throwIfAborted();
-                    this.host.addAsset({ id: item.assetId, kind, label, actor: recipe.actor, url, recipe });
+                    this.host.addAsset({ id: item.assetId, kind, label, actor: recipe.actor, url, recipe,
+                        visual: describeVisual(kind, item.visual) });
+                    assetId = item.assetId;
                 }
-                job.done[item.id] = item.assetId;
+                job.done[item.id] = assetId;
                 job.complete = Object.keys(job.done).length === job.plan.length;
                 await commit(job);
             }
-            this.announce(`已应用 ${job.plan.length} 项演出素材。`);
+            const reused = job.reused?.length || 0;
+            this.announce(reused ? `已应用 ${job.plan.length} 项演出素材，其中 ${reused} 项复用已有图片。`
+                : `已应用 ${job.plan.length} 项演出素材。`);
         } catch (error) {
             this.announce(signal.aborted ? '已取消编排，已保存的素材可继续使用。' : error.message || '编排失败。');
         } finally {
@@ -391,11 +405,14 @@ class Theater {
         const frame = this.frame();
         const session = this.session();
         const assets = this.library();
-        const art = artworkFor(frame, session?.room ?? {}, assets, effectiveCues(this.frames, this.cursor, session?.room.direction));
+        const room = session?.room ?? {};
+        const directed = effectiveCues(this.frames, this.cursor, room.direction);
+        const art = artworkFor(frame, room, assets, directed);
         if (this.hiddenCg === frame?.id) art.cg = null;
         const shown = art.cg || art.background;
         showImage(this.ui.background, art.background);
-        showImage(this.ui.sprite, art.cg ? null : art.sprite);
+        this.ui.cast.hidden = !!art.cg;
+        this.paintSprites(stageSprites(this.frames, this.cursor, room, assets, directed));
         showImage(this.ui.cg, art.cg);
         this.ui.scene.textContent = shown?.label || '舞台';
         this.dialog.querySelector('[data-action="hideCg"]').hidden = !art.cg;
@@ -418,6 +435,32 @@ class Theater {
         this.host.setPerformancePrompt(!this.demo && session?.room.cues && labels.length
             ? `你正在为视觉小说编写剧情。仅在画面需要切换时，把标记放在相应句子之前：[[sprite:角色名/素材名]]、[[bg:素材名]]、[[cg:素材名]]。素材名请从下列已有素材中选，标签可省略。仍正常输出剧情正文，不要解释标记。\n${labels.join('\n')}` : '');
         if (this.auto) this.queueAuto();
+    }
+
+    paintSprites(views) {
+        for (const [actor, img] of this.spriteNodes) {
+            if (!views.some(view => view.actor === actor)) {
+                img.remove();
+                this.spriteNodes.delete(actor);
+            }
+        }
+        const slots = views.length === 3 ? [27, 50, 73] : views.length === 2 ? [34, 66] : [50];
+        this.ui.cast.dataset.count = String(views.length);
+        for (const [i, view] of views.entries()) {
+            let img = this.spriteNodes.get(view.actor);
+            if (!img) {
+                img = element('img', 'lv-sprite');
+                img.alt = '';
+                img.dataset.ui = 'sprite';
+                img.dataset.actor = view.actor;
+                img.addEventListener('error', () => { img.hidden = true; });
+                this.spriteNodes.set(view.actor, img);
+                this.ui.cast.append(img);
+            }
+            img.dataset.speaking = String(view.speaking);
+            img.style.setProperty('--lv-sprite-x', `${slots[i]}%`);
+            showImage(img, view.asset);
+        }
     }
 
     jump(index) {
@@ -578,7 +621,9 @@ class Theater {
         for (const control of this.ui.libraryPane.querySelectorAll('[data-filter]')) {
             control.setAttribute('aria-pressed', String(control.dataset.filter === this.filter));
         }
-        const library = this.library().filter(asset => this.filter === 'all' || asset.kind === this.filter);
+        const all = this.library();
+        const library = all.filter(asset => this.filter === 'all' || asset.kind === this.filter);
+        this.renderReuseEditor(all.find(asset => asset.id === this.reuseAssetId));
         if (!library.length) {
             const empty = element('div', 'lv-empty', '这个分类还没有素材。');
             empty.append(button('前往生图或导入', () => this.openPane('studio')));
@@ -601,11 +646,54 @@ class Theater {
                 const entire = button('设为默认', () => void this.applyAsset(asset, true));
                 entire.disabled = this.demo || !this.session();
                 bar.append(entire);
+                if (!this.demo) bar.append(button('匹配描述', () => {
+                    this.reuseAssetId = asset.id;
+                    this.renderLibrary();
+                    this.ui.reusePanel.querySelector('input')?.focus();
+                }));
             }
             if (asset.recipe) bar.append(button('复用参数', () => this.reuse(asset)));
             tile.append(art, detail, bar);
             return tile;
         }));
+    }
+
+    renderReuseEditor(asset) {
+        const panel = this.ui.reusePanel;
+        panel.hidden = !asset || !VISUAL_FIELDS[asset.kind];
+        if (panel.hidden) { panel.replaceChildren(); return; }
+        const visual = reuseCatalog([asset], this.session()?.room.direction)[0]?.visual || {};
+        const form = element('form', 'lv-reuse-form');
+        form.append(element('strong', '', `匹配描述 · ${asset.label}`));
+        const fields = Object.entries(VISUAL_FIELDS[asset.kind]).map(([key, label]) => {
+            const field = element('label', 'lv-field', label);
+            const input = element('input');
+            input.name = key;
+            input.maxLength = key === 'appearance' || key === 'layout' ? 400 : 200;
+            input.value = visual[key] ?? (key === 'actor' ? asset.actor : key === 'location' ? asset.label : '');
+            field.append(input);
+            form.append(field);
+            return input;
+        });
+        const actions = element('div', 'lv-actions');
+        const submit = element('button', 'lv-primary', '保存描述');
+        submit.type = 'submit';
+        const dismiss = () => { this.reuseAssetId = null; this.renderLibrary(); };
+        const done = value => {
+            if (!this.host.setAssetVisual(asset.id, value)) return this.announce('找不到这张素材。');
+            dismiss();
+            this.announce(value ? '已保存匹配描述。' : '已清除匹配描述。');
+        };
+        actions.append(submit, button('清除描述', () => done(null)), button('关闭', dismiss));
+        form.append(actions);
+        form.onsubmit = event => {
+            event.preventDefault();
+            const input = Object.fromEntries(fields.map(field => [field.name, field.value]));
+            const next = describeVisual(asset.kind, input);
+            if (next) done(next);
+            else this.announce('背景填写场景名；立绘填写角色名和至少一项可见特征。');
+        };
+        panel.replaceChildren(form);
     }
 
     async mutateRoom(change) {
@@ -707,9 +795,19 @@ class Theater {
             const complete = (...args) => this.host.complete(profile, ...args);
             const memory = bookAt(frame.message, this.settings.useBook);
             const previous = visualState(this.frames, segment.id, this.session()?.room.direction);
-            const plan = await planReply(complete, [segment], previous, memory, { [kind]: true });
+            const reusable = reuseCatalog(this.library(), this.session()?.room.direction);
+            const plan = await planReply(complete, [segment], previous, memory, { [kind]: true }, undefined,
+                { guide: this.settings.directorGuide, reusable });
             if (!plan.length) { this.announce('这一段没有需要生成的同类画面。'); return; }
-            const tags = await makeTags(complete, this.settings.templates[kind], plan[0], segment, memory);
+            const reused = this.library().find(asset => asset.id === reusableAsset(plan[0], reusable));
+            if (reused && this.keyId === key && this.frame()?.id === frame.id && await this.host.hasImage(reused.url)) {
+                if (this.keyId === key && this.frame()?.id === frame.id) {
+                    await this.applyAsset(reused, false);
+                    this.announce(`已复用素材「${reused.label}」。`);
+                }
+                return;
+            }
+            const tags = await makeTags(complete, this.settings.templates[kind], plan[0], segment, memory, undefined, null, this.settings.tagGuide);
             if (this.keyId === key && form.kind.value === kind && form.prompt.value === original) {
                 form.prompt.value = tags.positive;
                 form.negative.value = tags.negative;

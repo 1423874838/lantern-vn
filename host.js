@@ -9,7 +9,7 @@ export const assetFile = name => new URL(`./assets/${name}`, import.meta.url).hr
 export const demoChat = Object.freeze([
     { name: DEMO_ACTOR, mes: '（雨水在玻璃上蜿蜒而下，书店的灯一盏盏亮了起来。）' },
     { name: DEMO_ACTOR, mes: '“你终于来了。我还以为今天等不到你了。”' },
-    { name: DEMO_ACTOR, mes: '她从旧书里抽出一封没有署名的信，指尖停在火漆上。' },
+    { name: DEMO_ACTOR, mes: '（她从旧书里抽出一封没有署名的信，指尖停在火漆上。）' },
     { name: DEMO_ACTOR, mes: '“这封信在我这里放了七年。今晚，要和我一起打开它吗？”' },
 ]);
 export const demoAssets = Object.freeze([
@@ -112,6 +112,17 @@ export function createHost(getContext) {
             context.extensionSettings[STORE] = { ...context.extensionSettings[STORE], assets: [asset, ...library] };
             context.saveSettingsDebounced();
         },
+        setAssetVisual(id, visual) {
+            const context = getContext();
+            const stored = context?.extensionSettings?.[STORE];
+            if (!stored?.assets?.some(asset => asset.id === id)) return false;
+            context.extensionSettings[STORE] = {
+                ...stored, assets: stored.assets.map(asset => asset.id === id
+                    ? { ...asset, visual, actor: asset.kind === 'sprite' && visual?.actor ? visual.actor : asset.actor } : asset),
+            };
+            context.saveSettingsDebounced();
+            return true;
+        },
         preferences() {
             return normalizePreferences(getContext()?.extensionSettings?.[STORE]?.preferences);
         },
@@ -176,6 +187,12 @@ export function createHost(getContext) {
             return isV5(body.model) ? generateV5(getContext(), body, signal) : generateImage(getContext(), body, signal);
         },
         saveImage(data, signal) { return saveImage(getContext(), data, signal); },
+        async hasImage(path, signal) {
+            const url = safeHostImage(path);
+            if (!url) return false;
+            try { return (await fetch(url, { method: 'HEAD', signal })).ok; }
+            catch (error) { if (signal?.aborted) throw error; return false; }
+        },
     };
     return host;
 }
