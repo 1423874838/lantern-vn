@@ -1,7 +1,7 @@
 import { artworkFor, buildImageRequest, buildStory, filterStory, isViewerName, KINDS, MODELS, normalizeLabel, SIZE } from './story.js';
 import { createHost, demoAssets, demoChat, demoReply, readImage } from './host.js';
 import { actorNamesMatch, bookAt, describeVisual, effectiveCues, makeBatchTags, makeTags, planReply, previousSpriteId, replySegments, reusableAsset, reuseCatalog, stageSprites, studioSprite, VISUAL_FIELDS, visualState } from './director.js';
-import { carryCgAssets, cgReference, generateArtwork, variantLabel } from './cg-variants.js';
+import { carryCgAssets, cgTagContext, generateArtwork, pendingCgPrompt, variantLabel } from './cg-variants.js';
 import { imageSeed, recordImageSeed } from './image-seed.js';
 import { modelForKind } from './preferences.js';
 import { isV5 } from './providers.js';
@@ -638,7 +638,7 @@ class Theater {
                         const priorId = item.kind === 'sprite' ? previousSpriteId(this.frames, item, room) : null;
                         const prior = priorId ? library.find(asset => asset.id === priorId && asset.recipe) : null;
                         return { item, segment, model: modelForKind(settings.novel, item.kind), prior,
-                            cgReference: cgReference(item, room.direction) };
+                            ...cgTagContext(item, room.direction, library) };
                     });
                     let tags;
                     try {
@@ -676,7 +676,7 @@ class Theater {
                     const seed = item.cgGroup?.seed ?? imageSeed(kind, item.visual, this.host.library());
                     const recipe = { kind, label, actor: item.visual.actor || '', prompt: tags.positive, seed, model,
                         ...(item.visual.nsfwActive ? { nsfwActive: true } : {}),
-                        ...(item.cgGroup ? { cgGroup: item.cgGroup, variant: item.visual.variant } : {}) };
+                        ...(item.cgGroup ? { cgGroup: item.cgGroup, variant: item.visual.variant, cgBaseWeights: tags.cgBaseWeights } : {}) };
                     this.setProgress(`NAI 出图中 (${doneImages}/${totalNeeded})`);
                     try {
                         const payload = buildImageRequest(recipe, settings.novel);
@@ -686,6 +686,10 @@ class Theater {
                         signal.throwIfAborted();
                         const url = await this.host.saveImage(image, signal);
                         signal.throwIfAborted();
+                        if (item.cgGroup) {
+                            tags.positive = recipe.prompt;
+                            delete tags.cgBaseWeights;
+                        }
                         tags.seed = seed;
                         this.host.addAsset({ id: item.assetId, kind, label, actor: recipe.actor, url, recipe,
                             visual: describeVisual(kind, item.visual) });
@@ -1700,7 +1704,12 @@ class Theater {
                         const details = element('details', 'lv-dir-tags');
                         const seed = linked?.recipe?.actualSeed ?? linked?.recipe?.seed ?? item.cgGroup?.seed ?? tag.seed;
                         details.append(element('summary', '', `查看生图提示词${seed != null ? `（Seed ${seed || '0 · 随机'}）` : ''}`));
-                        details.append(element('pre', '', tag.positive || ''));
+                        let prompt = tag.positive || '';
+                        if (item.cgGroup) {
+                            try { prompt = linked?.recipe?.prompt ?? pendingCgPrompt(item, tag, assets); }
+                            catch (error) { prompt = error.message + '\n' + prompt; }
+                        }
+                        details.append(element('pre', '', prompt));
                         row.append(details);
                     }
                     cues.append(row);
@@ -2015,13 +2024,13 @@ class Theater {
             }
             const tags = await makeTags(complete('tags'), this.settings.templates[kind], plan[0], segment, memory, undefined, null, this.settings.tagGuide, viewer, {
                 fanworkRoster: this.settings.fanworkRoster, cardHints, model: form.model.value, worldInfo,
-                cgReference: cgReference(plan[0], session?.room.direction),
+                ...cgTagContext(plan[0], session?.room.direction, this.host.library()),
             });
             if (this.keyId === key && form.kind.value === kind && form.prompt.value === original) {
                 form.prompt.value = tags.positive;
                 form.negative.value = '';
                 this.studioCg = plan[0].cgGroup ? { group: plan[0].cgGroup, variant: plan[0].visual.variant,
-                    frame: frame.id, key, prompt: tags.positive } : null;
+                    frame: frame.id, key, prompt: tags.positive, cgBaseWeights: tags.cgBaseWeights } : null;
             }
         } catch (error) {
             this.announce(error.message);
@@ -2044,7 +2053,7 @@ class Theater {
             : null;
         const cg = this.studioCg;
         if (values.kind === 'cg' && cg && cg.key === this.keyId && cg.frame === this.frame()?.id && cg.prompt === values.prompt) {
-            Object.assign(values, { nsfwActive: true, cgGroup: cg.group, variant: cg.variant });
+            Object.assign(values, { nsfwActive: true, cgGroup: cg.group, variant: cg.variant, cgBaseWeights: cg.cgBaseWeights });
         }
         values.seed = values.cgGroup?.seed ?? imageSeed(values.kind, spriteState, this.host.library());
         let payload;
@@ -2130,7 +2139,7 @@ class Theater {
             const priorSprite = prior ? { appearance: prior.appearance?.slice(0, 1000), tags: prior.prompt?.slice(0, 1500) } : null;
             const tags = await makeTags(complete, this.settings.templates[kind], item, segment, memory, undefined, priorSprite, this.settings.tagGuide, session.viewer || '', {
                 fanworkRoster: this.settings.fanworkRoster, cardHints: session.cardHints || [], model, worldInfo,
-                cgReference: cgReference(item, session.room.direction),
+                ...cgTagContext(item, session.room.direction, this.host.library()),
             });
             let linkedAssetId = null;
             await this.mutateRoom(room => {
@@ -2149,9 +2158,10 @@ class Theater {
             if (linkedAssetId) {
                 const existing = this.host.library().find(a => a.id === linkedAssetId);
                 if (existing?.recipe) {
-                    this.host.updateAsset(linkedAssetId, {
-                        recipe: { ...existing.recipe, prompt: tags.positive, negative: '', manual: false, model },
-                    });
+                    const recipe = { ...existing.recipe, prompt: tags.positive, negative: '', manual: false, model };
+                    // Retagging alone doesn't change the pixels used by img2img.
+                    if (item.cgGroup && recipe.cgSourceId === linkedAssetId) recipe.cgSourcePrompt ??= existing.recipe.prompt;
+                    this.host.updateAsset(linkedAssetId, { recipe });
                 }
             }
             this.announce('已按最新设置重新生成 Tag，点击「重绘」即可按新 Tag 出图。');

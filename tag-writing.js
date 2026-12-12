@@ -28,6 +28,49 @@ function tagKey(tag) {
     return tag.toLowerCase().replace(/(?<=[a-z0-9])[_-](?=[a-z])/g, ' ').replace(/\s+/g, ' ').replace(/[.!?]+$/, '').trim();
 }
 
+export const CG_DELTA_WEIGHT = 1.4;
+
+// contentTags has already expanded multi-tag weights and filtered exclusions.
+// Compare the content, not its spelling, position in the list or weight.
+function cgTokens(input) {
+    return contentTags(input).split(/, |(?<=[.!?])\s+/).filter(Boolean).map(token => {
+        const match = /^([\d.]+)::(.+)::$/.exec(token);
+        const tag = match?.[2] ?? token;
+        return { tag, key: tagKey(tag), weight: match?.[1] ?? '' };
+    });
+}
+
+const weightedTag = (tag, weight) => weight ? weight + '::' + tag + '::' : tag;
+
+export function cgTagSignature(positive) {
+    return JSON.stringify(cgTokens(positive).map(token => token.key).sort());
+}
+
+// Save only the weights we changed. If the user draws a different image
+// first, the original source candidate must become a normal variant instead.
+export function cgDeltaTags(positive, reference) {
+    const base = new Map(cgTokens(reference).map(t => [t.key, t.weight]));
+    if (!base.size) throw new Error('本组缺少有效的首图 Tag，请先检查首图。');
+    const cgBaseWeights = {};
+    let changes = 0;
+    const tags = cgTokens(positive).map(({ tag, key, weight }, index) => {
+        const shared = base.has(key);
+        const next = shared ? base.get(key) : String(Math.max(Number(weight), CG_DELTA_WEIGHT));
+        if (!shared) changes++;
+        if (next !== weight || (!shared && Number(weight) === CG_DELTA_WEIGHT)) {
+            cgBaseWeights[index] = Number(weight) === CG_DELTA_WEIGHT ? '' : weight;
+        }
+        return weightedTag(tag, next);
+    });
+    if (!changes) throw new Error('同组 CG 与首图没有新增的差异 Tag，请重新生成目标状态的 Tag。');
+    return { positive: tags.join(', '), ...(Object.keys(cgBaseWeights).length ? { cgBaseWeights } : {}) };
+}
+
+export function cgBasePrompt(positive, weights) {
+    if (!weights) return positive;
+    return cgTokens(positive).map(({ tag, weight }, i) => weightedTag(tag, weights[i] ?? weight)).join(', ');
+}
+
 export function contentTags(input) {
     if (typeof input !== 'string') return '';
     const raw = input.trim()

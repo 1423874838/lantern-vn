@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { generateArtwork } from '../cg-variants.js';
+import { cgTagContext, generateArtwork, pendingCgPrompt } from '../cg-variants.js';
+import { makeBatchTags, makeTags } from '../director.js';
+import { cgDeltaTags, contentTags } from '../tag-writing.js';
 import { buildImageRequest } from '../story.js';
 import { novelPacket } from '../providers.js';
 import { normalizePreferences } from '../preferences.js';
@@ -38,6 +40,9 @@ test('all three later variants use the first PNG and same seed, with no image by
     const cache = {};
     for (const id of ['deep','shallow','internal','external']) await draw(id,cache);
     assert.equal(packets[0].action,'generate');
+    assert.deepEqual(assets.map(a => a.recipe.prompt).reverse(), [
+        'window, deep', 'window, 1.4::shallow::', 'window, 1.4::internal::', 'window, 1.4::external::',
+    ]);
     assert.ok(!('image' in packets[0].parameters));
     for (const { action, parameters:p } of packets.slice(1)) {
         assert.equal(action,'img2img');
@@ -84,4 +89,73 @@ test('settings preserve zero and recover missing or invalid ratios',()=>{
     assert.deepEqual(prefs(), {strength:0.45,noise:0});
     assert.deepEqual(prefs({strength:0,noise:1}),{strength:0,noise:1});
     assert.deepEqual(prefs({strength:1.1,noise:-1}),prefs());
+});
+
+test('only new content gains weight, with normalized comparison and no nesting', () => {
+    const first = '1.2::Blue eyes::, side view, window, warm light';
+    const raw = '1.7::side_view::, blue-eyes, WINDOW, 1.1::open hands::, 1.6::smile::, masterpiece, -1::bad hands::';
+    const expected = 'side_view, 1.2::blue-eyes::, WINDOW, 1.4::open hands::, 1.6::smile::';
+    const tag = cgDeltaTags(raw, first);
+    assert.equal(tag.positive, expected);
+    assert.equal(contentTags(expected), expected);
+    assert.equal(cgDeltaTags(expected, first).positive, expected);
+    assert.throws(() => cgDeltaTags('1.4::WINDOW::, blue_eyes, Side-view', first), /差异/);
+    assert.throws(() => cgDeltaTags('window', 'masterpiece'), /首图/);
+});
+
+test('one shuffled batch weights three variants and rechecks the first image chosen manually', async () => {
+    const variants = ['deep', 'shallow', 'internal', 'external'];
+    const plan = variants.map(variant => ({ id: variant, kind: 'cg', cgGroup: group,
+        visual: { variant, nsfwActive: true, contact: 'oral' } }));
+    const segment = { id:'frame', text:'A' };
+    let calls = 0;
+    const tags = await makeBatchTags(async (system, data) => {
+        calls++;
+        assert.match(system, /1\.4::tag::/);
+        assert.ok(data.tasks.every(task => task.referenceVariant === 'deep'));
+        return JSON.stringify({tags:data.tasks.map(({id, acceptedChange: { variant }}) => ({
+            id, positive: 'window, ' + (variant === 'shallow' ? '1.4::shallow::' : variant),
+        })).reverse()});
+    }, plan.map(item => ({ item, segment })));
+    assert.equal(calls, 1);
+    assert.deepEqual([...tags.values()].map(t=>t.positive), [
+        'window, deep', 'window, 1.4::shallow::', 'window, 1.4::internal::', 'window, 1.4::external::',
+    ]);
+    const {draw, assets, packets} = mock();
+    const first = JSON.parse(JSON.stringify(tags.get('shallow')));
+    await draw('shallow', null, {prompt:first.positive, cgBaseWeights:first.cgBaseWeights});
+    assert.equal(assets[0].recipe.prompt, 'window, shallow');
+    assert.equal(pendingCgPrompt(plan[0], tags.get('deep'), assets), 'window, 1.4::deep::');
+    await draw('deep', null, {prompt:tags.get('deep').positive});
+    assert.ok(packets[1].input.endsWith('window, 1.4::deep::'));
+    assert.equal(packets[1].parameters.v4_prompt.caption.base_caption, packets[1].input);
+    const ledger = { job: {plan,tags:Object.fromEntries(tags)} };
+    const context = cgTagContext(plan[2], ledger, assets);
+    assert.deepEqual(context, {cgReference:'window, shallow',referenceVariant:'shallow'});
+    const result = await makeTags(async (_, data) => {
+        assert.equal(data.referenceVariant, 'shallow');
+        assert.equal(data.cgReference, 'window, shallow');
+        return JSON.stringify({positive:'window, internal'});
+    }, undefined, plan[2], segment, {}, undefined, null, undefined, '', context);
+    assert.equal(result.positive, 'window, 1.4::internal::');
+    const later = await makeBatchTags(async (_, data) => {
+        assert.deepEqual(data.cgReferences, {g1:'window, shallow'});
+        return JSON.stringify({tags:[{id:'t1',positive:'window, external'}]});
+    }, [{item:plan[3], segment, ...context}]);
+    assert.equal(later.get('external').positive, 'window, 1.4::external::');
+});
+
+test('a pending source edit waits for a redraw, and no-change variants cannot spend credits', async () => {
+    const {draw, assets, packets} = mock();
+    await draw('deep');
+    const source = assets[0].recipe;
+    source.cgSourcePrompt = source.prompt;
+    source.prompt = 'desk, deep';
+    assert.equal(cgTagContext({cgGroup:group}, {}, assets).cgReference, 'window, deep');
+    await assert.rejects(draw('shallow', null, {prompt:'1.4::window::, deep'}), /差异/);
+    assert.equal(packets.length, 1);
+    await draw('deep', null, {...source});
+    assert.equal(cgTagContext({cgGroup:group}, {}, assets).cgReference, 'desk, deep');
+    const result = await draw('external', null, {prompt:'desk, window, 1.6::external::'});
+    assert.ok(result.input.endsWith('desk, 1.4::window::, 1.6::external::'));
 });

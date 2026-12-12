@@ -162,7 +162,7 @@ test('a duplicate motion prompt is rejected before spending on two identical fra
     const {plan,segments} = await direct([start]);
     const requests = plan.map(item=>({item,segment:segments[0],model}));
     await assert.rejects(makeBatchTags(async ()=>JSON.stringify({tags:[
-        {id:'t1',positive:'lamp, window, masterpiece'}, {id:'t2',positive:'Lamp, window'},
+        {id:'t1',positive:'lamp, window, masterpiece'}, {id:'t2',positive:'1.4::window::, Lamp'},
     ]}),requests), /完全相同/);
 });
 

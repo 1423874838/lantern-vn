@@ -1,4 +1,6 @@
 import { cgImg2ImgSettings } from './preferences.js';
+import { cgBasePrompt, cgDeltaTags } from './tag-writing.js';
+import { buildImageRequest } from './story.js';
 
 // A group is one uninterrupted pose, never a global lookup by pose name.
 // The group and seed are saved with the plan before remote tagging or drawing.
@@ -124,13 +126,46 @@ export function carryCgAssets(job, ledger) {
     }
 }
 
-export function cgReference(item, ledger) {
-    if (!item.cgGroup) return;
+// Resolve the same source for both tag generation and image generation.
+// Older libraries are newest first and have no explicit reference ID.
+function cgSource(group, library) {
+    const members = library.filter(asset => asset.kind === 'cg'
+        && asset.recipe?.cgGroup?.id === group.id && asset.recipe.cgGroup.seed === group.seed);
+    const id = members.find(asset => asset.recipe.cgSourceId)?.recipe.cgSourceId || members.at(-1)?.id;
+    return { id, asset: members.find(asset => asset.id === id) };
+}
+
+export function cgTagContext(item, ledger, library = []) {
+    if (!item.cgGroup) return {};
+    const { id, asset } = cgSource(item.cgGroup, library);
+    if (asset) return {
+        referenceVariant: asset.recipe.variant,
+        cgReference: asset.recipe.cgSourcePrompt ?? asset.recipe.prompt,
+    };
+    // Before the first draw, use the planned first variant. Never pick
+    // another pending sibling just because it already has a tag.
     for (const job of Object.values(ledger || {})) {
-        const other = job.plan.find(entry => entry.cgGroup?.id === item.cgGroup.id
-            && entry.signature !== item.signature && alternate(entry.visual.variant) && job.tags?.[entry.id]?.positive);
-        if (other) return job.tags[other.id].positive;
+        const first = job.plan.find(entry => entry.cgGroup?.id === item.cgGroup.id
+            && entry.cgGroup.seed === item.cgGroup.seed && (!id || (job.done?.[entry.id] || entry.assetId) === id));
+        if (first) return { referenceVariant: first.visual.variant, cgReference: job.tags?.[first.id]?.positive };
     }
+    return {};
+}
+
+export function cgReference(item, ledger, library) {
+    return cgTagContext(item, ledger, library).cgReference;
+}
+
+function resolvePrompt(positive, weights, variant, source) {
+    const base = cgBasePrompt(positive, weights);
+    const reference = source?.recipe.cgSourcePrompt ?? source?.recipe.prompt;
+    if (!source || source.recipe.variant === variant) return base;
+    return cgDeltaTags(base, reference).positive;
+}
+
+export function pendingCgPrompt(item, tag, library) {
+    const { asset } = cgSource(item.cgGroup, library);
+    return asset ? resolvePrompt(tag.positive, tag.cgBaseWeights, item.visual.variant, asset) : tag.positive;
 }
 
 // The first saved image is the source even if the user drew the variants
@@ -138,19 +173,22 @@ export function cgReference(item, ledger) {
 export async function generateArtwork(host, payload, recipe, assetId, settings, signal, cache) {
     const group = recipe.cgGroup;
     if (recipe.kind !== 'cg' || !recipe.nsfwActive || !group?.id) return host.generate(payload, signal);
-    const members = host.library().filter(asset => asset.kind === 'cg'
-        && asset.recipe?.cgGroup?.id === group.id && asset.recipe.cgGroup.seed === group.seed);
-    // Older versions stored the library newest first, without a reference ID.
-    const sourceId = members.find(asset => asset.recipe.cgSourceId)?.recipe.cgSourceId
-        || members.at(-1)?.id || assetId;
+    const { id, asset: source } = cgSource(group, host.library());
+    const sourceId = id || assetId;
     recipe.cgSourceId = sourceId;
+    if (sourceId !== assetId && !source) throw new Error('本组首图已移除，请先重新绘制首图。');
+    const prompt = resolvePrompt(recipe.prompt, recipe.cgBaseWeights, recipe.variant, sourceId === assetId ? null : source);
+    delete recipe.cgBaseWeights;
+    delete recipe.cgSourcePrompt;
+    if (prompt !== recipe.prompt) {
+        recipe.prompt = prompt;
+        payload = { ...payload, prompt: buildImageRequest(recipe, settings).prompt };
+    }
     if (sourceId === assetId) {
         const image = await host.generate(payload, signal);
         if (cache) Object.assign(cache, { id: sourceId, image });
         return image;
     }
-    const source = members.find(asset => asset.id === sourceId);
-    if (!source) throw new Error('本组首图已移除，请先重新绘制首图。');
     let image;
     try {
         image = cache?.id === sourceId ? cache.image : await host.readCgReference(source.url, signal);

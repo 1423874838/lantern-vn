@@ -1,6 +1,6 @@
 import { artworkFor, EMOTE_TYPES, FX_TYPES, isViewerName, MOTION_TYPES, normalizeLabel, WEATHER_TYPES } from './story.js';
 import { composeBatchTagPrompt, composeDecisionPrompt, composeTagPrompt, modelForKind } from './preferences.js';
-import { contentTags } from './tag-writing.js';
+import { cgDeltaTags, cgTagSignature, contentTags } from './tag-writing.js';
 import { alternate, cgTrack, previousCgGroup } from './cg-variants.js';
 import { spriteChanges, spriteStates } from './sprite-state.js';
 
@@ -455,13 +455,17 @@ export async function makeBatchTags(completion, requests, signal, {
     const roster = new Set(kinds.includes('cg') ? fanworkRoster.slice(0, 24) : []);
     const groupIds = new Map();
     const references = {};
-    const tasks = requests.map(({ item, segment, model, prior, cgReference }, index) => {
-        let group;
-        if (item.cgGroup) {
-            if (!groupIds.has(item.cgGroup.id)) groupIds.set(item.cgGroup.id, 'g' + (groupIds.size + 1));
-            group = groupIds.get(item.cgGroup.id);
-            if (cgReference) references[group] = contentTags(cgReference).slice(0, 2500);
-        }
+    const referenceVariants = {};
+    for (const { item, cgReference, referenceVariant } of requests) {
+        if (!item.cgGroup) continue;
+        if (!groupIds.has(item.cgGroup.id)) groupIds.set(item.cgGroup.id, 'g' + (groupIds.size + 1));
+        const group = groupIds.get(item.cgGroup.id);
+        if (cgReference) references[group] = contentTags(cgReference);
+        if (referenceVariant) referenceVariants[group] = referenceVariant;
+        else if (!cgReference) referenceVariants[group] ??= item.visual.variant;
+    }
+    const tasks = requests.map(({ item, segment, model, prior }, index) => {
+        const group = groupIds.get(item.cgGroup?.id);
         if (item.kind === 'sprite') {
             const match = matchFanwork(item.visual.actor, fanworkRoster);
             if (match) roster.add(match);
@@ -473,7 +477,7 @@ export async function makeBatchTags(completion, requests, signal, {
         }
         return {
             id: 't' + (index + 1), kind: item.kind, targetModel: model || modelForKind(null, item.kind), acceptedChange: tagVisual(item.visual),
-            segmentId: segmentIds.get(segment.id), group, priorSprite: priorIds.get(prior?.id),
+            segmentId: segmentIds.get(segment.id), group, referenceVariant: referenceVariants[group], priorSprite: priorIds.get(prior?.id),
             camera: item.kind === 'cg' ? (item.visual.nsfwActive ? 'third-person-allowed' : 'first-person') : undefined,
         };
     });
@@ -481,24 +485,31 @@ export async function makeBatchTags(completion, requests, signal, {
         viewer: { name: viewer }, visualMemory: memory, worldInfo: worldInfo || undefined,
         cardHints: kinds.some(kind => kind !== 'background') ? cardHints.slice(0, 8) : undefined,
         fanworkRoster: roster.size ? [...roster] : undefined, priorSprites: priorIds.size ? priorSprites : undefined,
-        cgReferences: Object.keys(references).length ? references : undefined,
+        cgReferences: Object.keys(references).length ? { ...references } : undefined,
         ...packed, tasks,
     }, signal, batchOptions(tasks.length, 512));
     signal?.throwIfAborted();
     const rows = orderedResults(parseJson(raw)?.tags, tasks.map(task => task.id), '批量标签');
     // Validate the complete set before saving any tags or spending Anlas.
     const groupPrompts = new Set();
-    return new Map(rows.map((row, i) => {
+    const prompts = rows.map((row, i) => {
         const positive = contentTags(text(row.positive, 3500));
         if (!positive || (row.kind != null && row.kind !== tasks[i].kind)) {
             throw new Error('任务 ' + row.id + ' 的画面内容或素材类型无效，请检查 Tag 后重试。');
         }
         if (tasks[i].group) {
-            const key = tasks[i].group + ':' + positive.toLowerCase().replace(/\s+/g, '');
+            const key = tasks[i].group + ':' + cgTagSignature(positive);
             if (groupPrompts.has(key)) throw new Error('同组 CG 差分的 Tag 完全相同，请重新生成。');
             groupPrompts.add(key);
+            if (tasks[i].acceptedChange.variant === tasks[i].referenceVariant) references[tasks[i].group] ||= positive;
         }
-        return [requests[i].item.id, { positive }];
+        return positive;
+    });
+    return new Map(prompts.map((positive, i) => {
+        const { group, referenceVariant, acceptedChange } = tasks[i];
+        const delta = group && acceptedChange.variant !== referenceVariant;
+        if (delta && !references[group]) throw new Error('同组 CG 缺少首图 Tag，请先生成首图 Tag。');
+        return [requests[i].item.id, delta ? cgDeltaTags(positive, references[group]) : { positive }];
     }));
 }
 
@@ -517,7 +528,8 @@ export async function makeTags(completion, template, item, segment, memory, sign
         visualMemory: memory,
         worldInfo: worldInfo || undefined,
         priorSprite: priorContent(priorSprite),
-        cgReference: item.cgGroup && options.cgReference ? contentTags(options.cgReference).slice(0, 2500) : undefined,
+        referenceVariant: item.cgGroup ? options.referenceVariant ?? (options.cgReference ? undefined : item.visual.variant) : undefined,
+        cgReference: item.cgGroup && options.cgReference ? contentTags(options.cgReference) : undefined,
         spatialState: segment.spatialState || undefined,
         appearanceState: segment.appearanceState || undefined,
         viewer: { name: viewer, camera: item.kind === 'cg' ? (nsfwCg ? 'third-person-allowed' : 'first-person') : undefined },
@@ -526,6 +538,10 @@ export async function makeTags(completion, template, item, segment, memory, sign
     const parsed = parseJson(raw);
     const positive = contentTags(text(parsed?.positive, 3500));
     if (!positive) throw new Error('副 API 未返回有效的画面内容，请检查 Tag 后重试。');
+    if (item.cgGroup && options.referenceVariant !== item.visual.variant) {
+        if (options.cgReference) return cgDeltaTags(positive, options.cgReference);
+        if (options.referenceVariant) throw new Error('同组 CG 缺少首图 Tag，请先生成首图 Tag。');
+    }
     return { positive };
 }
 
