@@ -151,7 +151,7 @@ export function showSettings(container, theater, selected = 'general') {
         const negative = add('固定负面提示词', 'textarea', options.negative, { rows: 3, maxLength: 2500 });
         const spriteModel = add('立绘模型（V5 原生透明底）', 'select', options.spriteModel, { options: Object.fromEntries(Object.entries(MODELS).filter(([id]) => isV5(id))) });
         const cgModel = add('角色 CG 模型（默认 V5）', 'select', options.cgModel, { options: MODELS });
-        const backgroundModel = add('场景背景模型（默认 V4）', 'select', options.backgroundModel, { options: MODELS });
+        const backgroundModel = add('场景背景模型（默认 V4.5）', 'select', options.backgroundModel, { options: MODELS });
         const sampler = add('采样器', 'select', options.sampler, { options: SAMPLERS });
         const scheduler = add('噪声调度（V5 固定 Karras）', 'select', options.scheduler, { options: Object.fromEntries(SCHEDULES.map(id => [id, id])) });
         const steps = add('步数', 'number', options.steps, { min: 1, max: 50, required: true });
@@ -160,7 +160,7 @@ export function showSettings(container, theater, selected = 'general') {
             add(`${label}${axis}度`, 'number', options.sizes[kind][i], { min: 64, max: 2048, step: 64, required: true }))]));
         const key = add('NovelAI Key（V5 / V4 通用）', 'password', readKey('novelai'), { maxLength: 500, autocomplete: 'off' });
         const remember = add('在当前设备记住 NovelAI Key', 'checkbox', remembersKey('novelai'));
-        help('立绘与角色 CG 默认使用 V5（立绘原生透明底），场景背景默认使用 V4。填写此处的 NovelAI Key 后，V5 与 V4 均优先经酒馆 /proxy 或直连 NovelAI 官方接口生成（自动规避旧版 TauriTavern 无 /api/novelai 导致的 404 错误）。未勾选记住时，Key 仅在当前会话可用。');
+        help('立绘（V5 原生透明底）与角色 CG（V5 完整场景，不设透明底）默认使用 V5；场景背景默认使用 V4.5。填写此处的 NovelAI Key 后，V5 与 V4.5 均经酒馆 /proxy 或自动回退直连官方接口生成。修改此页参数后，可在素材库或「当前编排」点击「按最新设置重绘」原地更新已有图片。');
         save(next => {
             const dimensions = Object.fromEntries(Object.entries(sizes).map(([kind, fields]) => [kind, fields.map(field => field.valueAsNumber)]));
             for (const [kind, [width, height]] of Object.entries(dimensions)) if (width * height > 3145728) throw new Error(`${KINDS[kind]}的总像素不能超过 3,145,728。`);

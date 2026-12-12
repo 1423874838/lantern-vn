@@ -22,14 +22,28 @@ function visualSignature(kind, input) {
     return JSON.stringify([kind, ...Object.values(visual).map(canonical)]);
 }
 
+export function actorNamesMatch(left, right) {
+    const a = normalizeLabel(left);
+    const b = normalizeLabel(right);
+    if (!a || !b) return false;
+    if (a === b) return true;
+    return a.length >= 2 && b.length >= 2 && (a.includes(b) || b.includes(a));
+}
+
+export function normalizeSpriteAction(raw) {
+    const value = typeof raw === 'string' ? raw.trim() : '';
+    if (!value) return '双手正常垂下';
+    if (/招手|挥手|举手打招呼|wav(?:e|ing)/i.test(value)) return '招手';
+    if (/抱胸|双手交叉|双臂交叉|交抱|arms?\s*crossed|crossed\s*arms?/i.test(value)) return '抱胸';
+    if (/摸头|摸自己头|摸着头|挠头|按着头|摸头发|撩头发|hand on own head|touching (?:own )?(?:head|hair)|scratching head/i.test(value)) return '摸自己头';
+    return '双手正常垂下';
+}
+
 export function matchFanwork(actor, roster = []) {
     const target = normalizeLabel(actor);
     if (!target || !Array.isArray(roster) || !roster.length) return null;
     return roster.find(entry => normalizeLabel(entry?.name) === target)
-        || roster.find(entry => {
-            const name = normalizeLabel(entry?.name);
-            return name && name.length >= 2 && (target.includes(name) || name.includes(target));
-        })
+        || roster.find(entry => actorNamesMatch(target, entry?.name))
         || null;
 }
 
@@ -138,6 +152,8 @@ export function validatePlan(raw, segments, previous, kinds, memory, viewer, { f
     if (segments.some(segment => !rows.has(segment.id))) throw new Error('副 API 漏判了正文段落，请重试或更换模型。');
     const state = structuredClone(previous);
     const plan = [];
+    const spriteCountByActor = new Map();
+    const MAX_SPRITE_DIFFS_PER_ACTOR = 2;
     for (const segment of segments) {
         const row = rows.get(segment.id);
         if (effectsOut) {
@@ -152,19 +168,29 @@ export function validatePlan(raw, segments, previous, kinds, memory, viewer, { f
             if (kind === 'sprite') {
                 const actor = text(result.actor, 80) || segment.actor;
                 if (isViewerName(actor, viewer)) continue;
-                prior = Object.hasOwn(state.sprite, normalizeLabel(actor)) ? state.sprite[normalizeLabel(actor)] : null;
-                const rosterEntry = matchFanwork(actor, fanworkRoster);
+                const priorKey = Object.keys(state.sprite).find(key => actorNamesMatch(key, actor));
+                prior = priorKey ? state.sprite[priorKey] : null;
+                const canonicalActor = prior?.actor || actor;
+                const rosterEntry = matchFanwork(canonicalActor, fanworkRoster);
                 const identity = [memory?.after, memory?.before].flatMap(book => book?.npcs || [])
-                    .find(person => normalizeLabel(person.name) === normalizeLabel(actor))?.appearance;
+                    .find(person => actorNamesMatch(person.name, canonicalActor))?.appearance;
                 const canonTag = text(rosterEntry?.canonTag || result.canonTag, 300) || prior?.canonTag || '';
                 const appearance = text(rosterEntry?.traits || identity || result.appearance, 400) || prior?.appearance || '';
+                const outfit = text(result.outfit) || prior?.outfit || '';
+                const action = normalizeSpriteAction(result.action || prior?.action);
                 visual = {
-                    actor, canonTag, appearance,
+                    actor: canonicalActor, canonTag, appearance,
                     expression: text(result.expression) || prior?.expression || '',
-                    action: text(result.action) || prior?.action || '',
-                    outfit: text(result.outfit) || prior?.outfit || '',
+                    action,
+                    outfit,
                 };
                 if (!describeVisual(kind, visual)) continue;
+                const actorKey = normalizeLabel(canonicalActor);
+                const usedCount = spriteCountByActor.get(actorKey) || 0;
+                const majorChange = !prior
+                    || normalizeLabel(outfit) !== normalizeLabel(prior.outfit)
+                    || normalizeLabel(appearance) !== normalizeLabel(prior.appearance);
+                if (usedCount >= MAX_SPRITE_DIFFS_PER_ACTOR && !majorChange) continue;
             } else if (kind === 'background') {
                 prior = state.background;
                 const location = text(result.location) || prior?.location || '';
@@ -180,6 +206,10 @@ export function validatePlan(raw, segments, previous, kinds, memory, viewer, { f
             if (prior && visualSignature(kind, prior) === signature || kind === 'cg' && state.cg.includes(signature)) continue;
             const item = { id: `${segment.id}-${kind}`, frame: segment.id, frames: segment.frames, kind, signature, visual };
             plan.push(item);
+            if (kind === 'sprite') {
+                const actorKey = normalizeLabel(visual.actor);
+                spriteCountByActor.set(actorKey, (spriteCountByActor.get(actorKey) || 0) + 1);
+            }
             applyState(state, item);
         }
     }
@@ -237,18 +267,36 @@ export async function makeTags(completion, template, item, segment, memory, sign
 export function previousSpriteId(frames, item, room) {
     const indices = new Map(frames.map((frame, index) => [frame.id, index]));
     const limit = indices.get(item.frame) ?? 0;
-    const actor = normalizeLabel(item.visual.actor);
+    const actor = item.visual.actor;
     let previous;
     let closest = -1;
     for (const job of Object.values(room.direction || {})) for (const candidate of job.plan) {
-        if (candidate.kind !== 'sprite' || normalizeLabel(candidate.visual.actor) !== actor) continue;
+        if (candidate.kind !== 'sprite' || !actorNamesMatch(candidate.visual.actor, actor)) continue;
         const asset = job.done?.[candidate.id];
         const position = indices.get(candidate.frame);
         if (!asset || position == null || position >= limit || position <= closest) continue;
         previous = asset;
         closest = position;
     }
-    return previous || room.cast?.find(member => normalizeLabel(member.actor) === actor)?.id;
+    return previous || room.cast?.find(member => actorNamesMatch(member.actor, actor))?.id;
+}
+
+export function actorSpriteSeed(actor, room = {}, library = []) {
+    if (room?.actorSeeds && typeof room.actorSeeds === 'object') {
+        for (const [key, seed] of Object.entries(room.actorSeeds)) {
+            if (actorNamesMatch(key, actor) && Number.isInteger(seed) && seed >= 0 && seed <= 4294967295) {
+                return seed;
+            }
+        }
+    }
+    for (let i = library.length - 1; i >= 0; i--) {
+        const asset = library[i];
+        const seed = asset?.recipe?.seed;
+        if (asset?.kind === 'sprite' && actorNamesMatch(asset.actor, actor) && Number.isInteger(seed) && seed >= 0 && seed <= 4294967295) {
+            return seed;
+        }
+    }
+    return null;
 }
 
 export function effectiveCues(frames, cursor, ledger) {
@@ -302,28 +350,40 @@ export function stageSprites(frames, cursor, room, assets, directed, viewer = ''
     const frame = frames[cursor];
     const views = new Map();
     const active = normalizeLabel(frame?.actor);
-    const talking = frame?.role === 'actor' ? normalizeLabel(frame.speaker) : '';
+    const talking = frame?.role === 'actor' ? normalizeLabel(frame.speaker || frame.actor) : '';
+    const hasMatchedView = actor => Array.from(views.keys()).some(existing => actorNamesMatch(existing, actor));
+    const directedSpriteFor = who => {
+        if (!directed.sprites || !who) return undefined;
+        if (directed.sprites.has(who)) return directed.sprites.get(who);
+        for (const [key, id] of directed.sprites) {
+            if (actorNamesMatch(key, who)) return id;
+        }
+        return undefined;
+    };
     const pick = asset => {
         if (!asset || isViewerName(asset.actor, viewer)) return;
         const actor = normalizeLabel(asset.actor) || active;
-        if (!views.has(actor) && views.size < 3) views.set(actor, { asset, actor, speaking: Boolean(talking && talking === actor) });
+        if (!hasMatchedView(actor) && views.size < 3) {
+            views.set(actor, { asset, actor, speaking: Boolean(talking && actorNamesMatch(talking, actor)) });
+        }
     };
-    const considered = new Set();
+    const considered = [];
+    const wasConsidered = who => considered.some(item => actorNamesMatch(item, who));
     const byId = new Map(assets.map(asset => [asset.id, asset]));
     for (let i = cursor; i >= 0 && views.size < 3; i--) {
         const beat = frames[i];
         const who = normalizeLabel(beat.actor);
         const scene = room.scenes?.[beat.id];
         if (i === cursor && scene?.sprite) pick(byId.get(scene.sprite));
-        if (considered.has(who)) continue;
-        considered.add(who);
+        if (wasConsidered(who)) continue;
+        if (who) considered.push(who);
         if (scene?.sprite === null || beat.sprite === null) continue;
-        const scopedRoom = who === active ? room : { ...room, sprite: undefined };
-        pick(artworkFor(beat, scopedRoom, assets, { sprite: directed.sprites?.get(who) }).sprite);
+        const scopedRoom = actorNamesMatch(who, active) ? room : { ...room, sprite: undefined };
+        pick(artworkFor(beat, scopedRoom, assets, { sprite: directedSpriteFor(who) }).sprite);
     }
     if (frame?.sprite !== null && room.scenes?.[frame?.id]?.sprite !== null) {
         for (const [actor, id] of directed.sprites ?? []) {
-            if (!considered.has(actor)) pick(byId.get(id));
+            if (!wasConsidered(actor)) pick(byId.get(id));
         }
     }
     if (!frame) pick(byId.get(room.sprite));

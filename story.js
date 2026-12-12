@@ -1,4 +1,4 @@
-import { IMAGE_SIZES, SAMPLERS, SCHEDULES } from './preferences.js';
+import { IMAGE_SIZES, QUALITY_TAGS, SAMPLERS, SCHEDULES } from './preferences.js';
 
 export const KINDS = { sprite: '立绘差分', background: '场景背景', cg: '剧情 CG' };
 export const MODELS = {
@@ -229,11 +229,12 @@ export function buildImageRequest(values, settings = {}) {
     const { kind, model, prompt, appearance, negative } = values;
     if (!Object.hasOwn(KINDS, kind) || !Object.hasOwn(MODELS, model)) throw new Error('请选择有效的素材类型和模型。');
     if (!prompt?.trim()) throw new Error('请填写画面提示词。');
+    // Only V5 standing sprites request transparent alpha; CG and backgrounds are always opaque full scenes.
     const transparent = kind === 'sprite' && model.startsWith('nai-diffusion-5-');
     const hints = {
-        sprite: ['solo, visual novel character sprite',
+        sprite: ['solo, standing, facing viewer, straight-on, visual novel character sprite',
             transparent ? 'transparent background, has alpha, no floor, no cast shadow' : 'simple background'],
-        background: ['visual novel background, scenery, detailed background, no humans'],
+        background: ['no humans, scenery, location, detailed background, wide shot, eye-level, visual novel background'],
         cg: ['visual novel cg, pov, first-person perspective'],
     };
     const [width, height] = settings.sizes?.[kind] ?? SIZE[kind];
@@ -244,11 +245,14 @@ export function buildImageRequest(values, settings = {}) {
     if (!Number.isInteger(seed) || seed < 0 || seed > 4294967295) throw new Error('种子必须是 0 到 4294967295 的整数。');
     const fixed = settings.positive?.trim();
     const base = kind === 'cg' ? [...hints.cg, fixed] : [fixed, ...hints[kind]];
-    const positiveJoined = [...base, kind !== 'background' && appearance?.trim(), prompt.trim()].filter(Boolean).join(', ');
+    const qualityTail = QUALITY_TAGS[model] || '';
+    const hasQuality = qualityTail && /masterpiece/i.test(prompt);
+    const positiveJoined = [...base, kind !== 'background' && appearance?.trim(), prompt.trim(), !hasQuality && qualityTail].filter(Boolean).join(', ');
     const negativeJoined = [
-        settings.negative?.trim() ?? 'lowres, worst quality, bad quality, text, watermark, logo, signature, speech bubble, comic, 4koma',
-        kind === 'background' && 'person, people, character, silhouette, crowd, 1girl, 1boy',
-        kind === 'cg' && 'third-person view, over-the-shoulder shot, reflection of the viewpoint character, 2koma, 4koma, multi-panel',
+        settings.negative?.trim() ?? 'lowres, artistic error, film grain, scan artifacts, worst quality, bad quality, jpeg artifacts, very displeasing, chromatic aberration, multiple views, logo, text, watermark, signature, speech bubble, comic, 4koma',
+        kind === 'sprite' && 'from behind, back, profile, side view, turning away, sitting, lying, walking, holding bag, scenery, detailed background, floor, cast shadow',
+        kind === 'background' && 'person, people, character, silhouette, crowd, 1girl, 1boy, portrait, blurry, depth of field, bokeh',
+        kind === 'cg' && 'transparent background, simple background, white background, third-person view, over-the-shoulder shot, reflection of the viewpoint character, 2koma, 4koma, multi-panel',
         negative?.trim(),
     ].filter(Boolean).join(', ');
     return {

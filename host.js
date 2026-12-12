@@ -154,6 +154,16 @@ export function createHost(getContext) {
             context.saveSettingsDebounced();
             return true;
         },
+        updateAsset(id, patch) {
+            const context = getContext();
+            const stored = context?.extensionSettings?.[STORE];
+            if (!stored?.assets?.some(asset => asset.id === id)) return false;
+            context.extensionSettings[STORE] = {
+                ...stored, assets: stored.assets.map(asset => asset.id === id ? { ...asset, ...patch } : asset),
+            };
+            context.saveSettingsDebounced();
+            return true;
+        },
         preferences() {
             return normalizePreferences(getContext()?.extensionSettings?.[STORE]?.preferences);
         },

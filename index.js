@@ -1,6 +1,6 @@
 import { artworkFor, buildImageRequest, buildStory, isViewerName, KINDS, MODELS, normalizeLabel, SIZE } from './story.js';
 import { createHost, demoAssets, demoChat, readImage } from './host.js';
-import { bookAt, describeVisual, effectiveCues, makeTags, planReply, previousSpriteId, replySegments, reusableAsset, reuseCatalog, stageSprites, VISUAL_FIELDS, visualState } from './director.js';
+import { actorNamesMatch, actorSpriteSeed, bookAt, describeVisual, effectiveCues, makeTags, planReply, previousSpriteId, replySegments, reusableAsset, reuseCatalog, stageSprites, VISUAL_FIELDS, visualState } from './director.js';
 import { filterText, modelForKind } from './preferences.js';
 import { isV5 } from './providers.js';
 import { showSettings } from './settings-ui.js';
@@ -414,13 +414,17 @@ class Theater {
         this.directionRequest = controller;
         if (this.drawer === 'direction') this.renderDirection();
         const complete = (...args) => this.host.complete(profile, ...args);
-        const commit = async job => {
+        const commit = async (job, seedEntry = null) => {
             if (this.discardedJobs.has(jobKey)) throw new DOMException('Aborted', 'AbortError');
             signal.throwIfAborted();
             if (this.session()?.key !== session.key) throw new Error('聊天已切换，已结束本次编排。');
             const saved = await this.mutateRoom(room => {
                 room.direction ||= {};
                 room.direction[jobKey] = structuredClone(job);
+                if (seedEntry?.actorKey && Number.isInteger(seedEntry.seed)) {
+                    room.actorSeeds ||= {};
+                    room.actorSeeds[seedEntry.actorKey] = seedEntry.seed;
+                }
             });
             if (!saved) throw new Error('编排进度未写入。可以重新打开当前回复重试。');
         };
@@ -474,8 +478,11 @@ class Theater {
                         const tags = await makeTags(complete, settings.templates[kind], item, segment, memory, signal, priorSprite, settings.tagGuide, viewer, {
                             fanworkRoster: settings.fanworkRoster, cardHints, model,
                         });
-                        job.tags[item.id] = { ...tags, seed: prior?.seed ?? crypto.getRandomValues(new Uint32Array(1))[0] };
-                        await commit(job);
+                        const lockedSeed = kind === 'sprite'
+                            ? (actorSpriteSeed(item.visual.actor, this.session()?.room ?? {}, this.host.library()) ?? prior?.seed ?? crypto.getRandomValues(new Uint32Array(1))[0])
+                            : crypto.getRandomValues(new Uint32Array(1))[0];
+                        job.tags[item.id] = { ...tags, seed: lockedSeed };
+                        await commit(job, kind === 'sprite' ? { actorKey: normalizeLabel(item.visual.actor), seed: lockedSeed } : null);
                     }
                     const tags = job.tags[item.id];
                     const label = (item.visual.moment || item.visual.location || [item.visual.actor, item.visual.expression || item.visual.action || item.visual.outfit].join(' · ')).slice(0, 64);
@@ -734,7 +741,7 @@ class Theater {
                 void img.offsetWidth;
                 img.classList.add('lv-sprite-fade');
             }
-            const shouldMove = motion && this.settings.stageEffects && (motionTarget ? motionTarget === view.actor : view.speaking || views.length === 1);
+            const shouldMove = motion && this.settings.stageEffects && (motionTarget ? actorNamesMatch(motionTarget, view.actor) : view.speaking || views.length === 1);
             if (shouldMove) {
                 slot.dataset.motion = '';
                 void slot.offsetWidth;
@@ -742,7 +749,7 @@ class Theater {
                 clearTimeout(slot._motionTimer);
                 slot._motionTimer = setTimeout(() => { slot.dataset.motion = ''; }, 760);
             }
-            const shouldEmote = emote && this.settings.stageEffects && (emoteTarget ? emoteTarget === view.actor : view.speaking || views.length === 1);
+            const shouldEmote = emote && this.settings.stageEffects && (emoteTarget ? actorNamesMatch(emoteTarget, view.actor) : view.speaking || views.length === 1);
             if (shouldEmote && EMOTE_GLYPHS[emote.type]) {
                 const glyph = EMOTE_GLYPHS[emote.type];
                 badge.textContent = glyph.symbol;
@@ -1060,7 +1067,14 @@ class Theater {
                     top.append(badge, stateNode);
                     const assetId = job?.done?.[item.id];
                     const linked = assetId ? assets.find(asset => asset.id === assetId) : null;
-                    if (linked) top.append(element('span', 'lv-dir-asset', `素材：${linked.label}`));
+                    if (linked) {
+                        top.append(element('span', 'lv-dir-asset', `素材：${linked.label}`));
+                        if (linked.recipe && !this.demo) {
+                            const redrawBtn = button('重绘', () => void this.redrawAsset(linked));
+                            redrawBtn.disabled = Boolean(this.imageRequest || this.directionRequest || this.saving);
+                            top.append(redrawBtn);
+                        }
+                    }
                     row.append(top, element('p', 'lv-dir-desc', describeCue(item)));
                     const tag = job?.tags?.[item.id];
                     if (tag) {
@@ -1168,7 +1182,14 @@ ${tag.negative || ''}`),
                     this.ui.reusePanel.querySelector('input')?.focus();
                 }));
             }
-            if (asset.recipe) bar.append(button('复用参数', () => this.reuse(asset)));
+            if (asset.recipe) {
+                if (!this.demo) {
+                    const redraw = button('按最新设置重绘', () => void this.redrawAsset(asset));
+                    redraw.disabled = Boolean(this.imageRequest || this.directionRequest || this.saving);
+                    bar.append(redraw);
+                }
+                bar.append(button('复用参数', () => this.reuse(asset)));
+            }
             tile.append(art, detail, bar);
             return tile;
         }));
@@ -1402,6 +1423,53 @@ ${tag.negative || ''}`),
         const extra = pending.transparent ? ' · V5 透明底请求' : '';
         this.ui.resultInfo.textContent = pending.recipe ? `种子 ${pending.recipe.seed}${extra}` : pending.values.label;
         this.ui.save.disabled = this.saving || this.demo;
+    }
+
+
+    async redrawAsset(asset) {
+        if (!asset?.recipe || this.demo || !this.host.ready || this.imageRequest || this.directionRequest || this.saving || this.suggesting) {
+            if (!this.demo) this.announce('请等待当前生图或编排任务完成后再重绘。');
+            return;
+        }
+        const kind = asset.kind;
+        const model = modelForKind(this.settings.novel, kind);
+        const seed = kind === 'sprite'
+            ? (actorSpriteSeed(asset.actor, this.session()?.room ?? {}, this.host.library()) ?? asset.recipe.seed)
+            : '';
+        const values = {
+            kind,
+            label: asset.label,
+            actor: asset.actor || asset.recipe.actor || '',
+            appearance: asset.recipe.appearance || '',
+            prompt: asset.recipe.prompt || '',
+            negative: asset.recipe.negative || '',
+            model,
+            seed,
+        };
+        let payload;
+        try { payload = buildImageRequest(values, this.settings.novel); }
+        catch (error) { this.announce(error.message); return; }
+        const controller = new AbortController();
+        this.imageRequest = controller;
+        if (this.drawer === 'library') this.renderLibrary();
+        if (this.drawer === 'direction') this.renderDirection();
+        this.announce(`正在按最新设置重绘${KINDS[kind]}「${asset.label}」…`);
+        try {
+            const dataUrl = await this.host.generate(payload, controller.signal);
+            controller.signal.throwIfAborted();
+            const url = await this.host.saveImage(dataUrl, controller.signal);
+            controller.signal.throwIfAborted();
+            const recipe = { ...asset.recipe, ...values, model, seed: payload.seed };
+            this.host.updateAsset(asset.id, { url, recipe });
+            this.announce(`已重绘并更新「${asset.label}」（${MODELS[model] || model}）。`);
+        } catch (error) {
+            this.announce(controller.signal.aborted ? '已取消重绘。' : error.message || '重绘失败。');
+        } finally {
+            this.imageRequest = null;
+            this.paint();
+            if (this.drawer === 'library') this.renderLibrary();
+            if (this.drawer === 'direction') this.renderDirection();
+        }
     }
 
     async savePending() {
