@@ -1,3 +1,6 @@
+import { DEFAULT_TEMPLATES, TAG_WRITING_GUIDE, tagRulesFor } from './tag-writing.js';
+export { DEFAULT_TEMPLATES, TAG_WRITING_GUIDE };
+
 export const IMAGE_SIZES = { sprite: [832, 1216], background: [1344, 768], cg: [1216, 832] };
 export const SAMPLERS = {
     k_euler_ancestral: 'Euler Ancestral',
@@ -20,16 +23,6 @@ export const SPRITE_ACTIONS = {
     '招手': 'waving, one hand raised',
     '抱胸': 'arms crossed',
     '摸自己头': 'hand on own head',
-};
-
-export const QUALITY_TAGS = {
-    'nai-diffusion-5-full': 'very aesthetic, masterpiece, no text',
-    'nai-diffusion-5-curated': 'very aesthetic, masterpiece, no text',
-    'nai-diffusion-4-5-full': 'location, very aesthetic, masterpiece, no text',
-    'nai-diffusion-4-5-curated': 'location, masterpiece, no text, -0.8::feet::, rating:general',
-    'nai-diffusion-4-full': 'no text, best quality, very aesthetic, absurdres',
-    'nai-diffusion-4-curated': 'rating:general, best quality, very aesthetic, absurdres',
-    'nai-diffusion-3': 'best quality, amazing quality, very aesthetic, absurdres',
 };
 
 const tagRules = 'Use concise English Danbooru tags for stable visual anchors, then short concrete English phrases for details that tags cannot express. Describe only visible facts. Keep known identity, hairstyle, eye color and clothing consistent unless the accepted change explicitly replaces them. Put subject and framing before lighting and small details. Do not translate dialogue into visible lettering. Return a JSON object with positive and negative strings only.';
@@ -446,7 +439,7 @@ person, people, 1girl, 1boy, character, silhouette, crowd, portrait, text, water
 必须包含：transparent background, simple background, white background, 2koma, 4koma, comic, speech bubble, text, watermark, signature, logo, bad anatomy, bad hands, extra fingers, extra limbs, blurry face；按景别排除画外部位；同人 AU 换装时排除冲突原设服装；多人同框时排除串色特征；非 NSFW 常规 CG 额外排除 third-person view, over-the-shoulder shot。`,
 };
 
-export const DEFAULT_TEMPLATES = Object.fromEntries(Object.entries(version112Templates).map(([kind, template]) => [
+const version113Templates = Object.fromEntries(Object.entries(version112Templates).map(([kind, template]) => [
     kind, template.split(/\n[二三]、负面标签/)[0].trim().replace('positive 与 negative', 'positive'),
 ]));
 
@@ -459,7 +452,7 @@ const version112TagGuide = `【ST-BaiBai-Image 插画模式 · NovelAI V5 / V4.5
 6. 发色防污染与权重防崩坏：每位角色只选一种准确安全发色（禁用 snow white hair、sky blue hair、sepia hair、coffee brown hair、brick red hair、tan hair、baby blue hair 等污染词）；加权仅用配对的 1.2::tag::，严禁在提示词末尾留下裸数字。
 7. NSFW 准确表达：当剧情明确进入显式 NSFW 画面时，按实际可见情况准确写出身体部位、性器官、体位与接触动作的 Danbooru 词，不以笼统词敷衍，也不虚构被遮挡部位。`;
 
-export const TAG_WRITING_GUIDE = version112TagGuide.replace('在 negative 排除原设默认服', '只写当前可见的服饰');
+const version113TagGuide = version112TagGuide.replace('在 negative 排除原设默认服', '只写当前可见的服饰');
 
 export const DECISION_FORMAT = `【整条输出】
 仅返回一个 JSON 对象。示例 {"segments":[{"id":"s1","present":{"林汐":"在{{user}}视线内","小乔":"不在{{user}}视线内"}},{"id":"s2","present":{},"transition":true}]}。
@@ -483,19 +476,20 @@ export function composeDecisionPrompt(guide = DIRECTOR_GUIDE) {
         '只返回包含 segments 数组的 JSON 对象，按输入顺序逐个复制 id，每个 id 恰好一次。无变化也须写 id 与 present。省略未变化的素材类别，完整描述有变化的素材，延续 CG 须明确写 hold。不要回抄正文、状态表或已有画面。',
     ].join('\n\n');
 }
-export function composeTagPrompt(template, guide = TAG_WRITING_GUIDE, kind) {
-    return [template, guide, kind === 'cg' ? CG_VIEWPOINT : '', TAG_FORMAT].filter(Boolean).join('\n\n');
+export function composeTagPrompt(template, guide = TAG_WRITING_GUIDE, kind, model = modelForKind(null, kind)) {
+    return [template || DEFAULT_TEMPLATES[kind], guide, kind === 'cg' ? CG_VIEWPOINT : '', tagRulesFor([model]), TAG_FORMAT].filter(Boolean).join('\n\n');
 }
 
-export function composeBatchTagPrompt(templates = DEFAULT_TEMPLATES, guide = TAG_WRITING_GUIDE, kinds = Object.keys(templates)) {
+export function composeBatchTagPrompt(templates = DEFAULT_TEMPLATES, guide = TAG_WRITING_GUIDE, kinds = Object.keys(templates), models = kinds.map(kind => modelForKind(null, kind))) {
     const included = ['sprite', 'background', 'cg'].filter(kind => kinds.includes(kind));
     return [
         '一次为 tasks 中的每个任务分别写一张图的英文标签。编排已完成，禁止重新判定、增删任务或把多张图合为一张。',
         SEGMENT_INPUT,
         '按 segmentId 查找段落，按 kind 选用下方对应模板。每个任务以 acceptedChange 和 targetModel 为准。立绘只画 acceptedChange.actor 指定的角色，即使该段正在说话的是另一个人。按该角色的状态行提取动作、表情和服饰。priorSprite 指向 priorSprites 中的历史立绘。保持同一角色的外貌一致，不得混用不同任务的人物、场景或构图。',
         guide,
-        ...included.map(kind => '【仅适用于 ' + kind + ' 的单图规范】\n' + templates[kind]),
+        ...included.map(kind => '【仅适用于 ' + kind + ' 的单图规范】\n' + (templates[kind] || DEFAULT_TEMPLATES[kind])),
         included.includes('cg') ? CG_VIEWPOINT : '',
+        tagRulesFor(models),
         '【整批输出格式】模板中的单张图要求逐项执行。只返回一个 JSON 对象，例如 {"tags":[{"id":"t1","positive":"英文标签"}]}。每项原样复制 tasks 中的任务 id，不能使用段落 id。每个任务必须且只能出现一次，即使只有一项也使用 tags 数组。只写 id 和非空字符串 positive。不输出正文、分析、代码围栏或额外字段。',
     ].filter(Boolean).join('\n\n');
 }
@@ -542,7 +536,7 @@ export function normalizePreferences(input) {
     const data = input || {};
     const templates = Object.fromEntries(Object.entries(defaults.templates).map(([kind, value]) => {
         const saved = data.templates?.[kind];
-        const obsolete = saved === version112Templates[kind] || saved === legacyTemplates[kind]
+        const obsolete = saved === version113Templates[kind] || saved === version112Templates[kind] || saved === legacyTemplates[kind]
             || saved === version13Templates[kind]
             || saved === version14Templates[kind]
             || saved === version151Templates[kind]
@@ -558,7 +552,7 @@ export function normalizePreferences(input) {
         ? savedDirector : defaults.directorGuide;
     const savedTag = data.tagGuide;
     const tagGuide = typeof savedTag === 'string' && savedTag.trim()
-        && savedTag !== version112TagGuide && savedTag !== version13TagGuide && savedTag !== version14TagGuide && savedTag !== version151TagGuide && savedTag !== version160TagGuide
+        && savedTag !== version113TagGuide && savedTag !== version112TagGuide && savedTag !== version13TagGuide && savedTag !== version14TagGuide && savedTag !== version151TagGuide && savedTag !== version160TagGuide
         ? savedTag : defaults.tagGuide;
     const savedNovel = data.novel || {};
     // Preserve existing shared values once. Subsequent edits to either profile are independent.

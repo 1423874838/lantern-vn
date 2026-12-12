@@ -218,7 +218,7 @@ export function novelPacket(body) {
             input: prompt, model, action: 'generate',
             parameters: {
                 params_version: 3, width, height, scale, sampler, steps, seed, n_samples: 1, noise_schedule: scheduler,
-                ucPreset: 3, qualityToggle: true, ...sampling, dynamic_thresholding: false, controlnet_strength: 1,
+                ucPreset: 3, qualityToggle: false, ...sampling, dynamic_thresholding: false, controlnet_strength: 1,
                 add_original_image: true, reference_strength_multiple: [], reference_image_multiple_cached: [],
                 legacy: false, legacy_v3_extend: false, use_coords: false, legacy_uc: false, characterPrompts: [],
                 negative_prompt, v4_prompt: caption(prompt), v4_negative_prompt: negCaption(negative_prompt),

@@ -1812,7 +1812,7 @@ class Theater {
     values() {
         const values = Object.fromEntries(new FormData(this.ui.studioForm));
         for (const name of ['label', 'actor', 'prompt', 'appearance', 'negative']) values[name] = values[name].trim();
-        return values;
+        return { ...values, manual: true };
     }
 
     setStudioModel(preferred) {
@@ -2017,7 +2017,7 @@ class Theater {
                 const existing = this.host.library().find(a => a.id === linkedAssetId);
                 if (existing?.recipe) {
                     this.host.updateAsset(linkedAssetId, {
-                        recipe: { ...existing.recipe, prompt: tags.positive, negative: '', model },
+                        recipe: { ...existing.recipe, prompt: tags.positive, negative: '', manual: false, model },
                     });
                 }
             }
@@ -2097,7 +2097,7 @@ class Theater {
             }
             const redraw = button('重绘', () => {
                 if (prompt && !prompt.value.trim()) { prompt.focus(); return; }
-                void this.redrawAsset(prompt ? { ...asset, recipe: { prompt: prompt.value.trim() } } : asset);
+                void this.redrawAsset(prompt ? { ...asset, recipe: { prompt: prompt.value.trim(), manual: true } } : asset);
             });
             redraw.className = 'lv-primary';
             redraw.disabled = this.demo || busy || !this.host.ready;
@@ -2118,6 +2118,9 @@ class Theater {
             kind,
             label: asset.label,
             actor: asset.actor || asset.recipe.actor || '',
+            // Old studio forms saved appearance even when empty. Automatic
+            // recipes only stored the generated prompt and the visual state.
+            manual: asset.recipe.manual ?? (!Object.hasOwn(asset, 'visual') && Object.hasOwn(asset.recipe, 'appearance')),
             appearance: asset.recipe.appearance || '',
             prompt: asset.recipe.prompt || '',
             negative: asset.recipe.negative || '',

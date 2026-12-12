@@ -1,5 +1,5 @@
 import { KINDS, MODELS } from './story.js';
-import { apiEndpoint, BACKGROUND_PARAMS, composeBatchTagPrompt, composeDecisionPrompt, composeTagPrompt, DEFAULT_TEMPLATES, DIRECTOR_GUIDE, filterText, readKey, remembersKey, SAMPLERS, saveKey, SCHEDULES, STORY_RULES, TAG_WRITING_GUIDE, TYPEWRITER_SPEEDS, validateRegex } from './preferences.js';
+import { apiEndpoint, BACKGROUND_PARAMS, composeBatchTagPrompt, composeDecisionPrompt, composeTagPrompt, DEFAULT_TEMPLATES, DIRECTOR_GUIDE, filterText, modelForKind, readKey, remembersKey, SAMPLERS, saveKey, SCHEDULES, STORY_RULES, TAG_WRITING_GUIDE, TYPEWRITER_SPEEDS, validateRegex } from './preferences.js';
 import { isV5 } from './providers.js';
 
 const sections = { general: '演出', regex: '正则', novel: 'NovelAI', api: '副 API', templates: '生图提示词' };
@@ -304,6 +304,7 @@ export function showSettings(container, theater, selected = 'general') {
             }
         }
         select(theater.novelTab || 'characters');
+        help('质量词、画风和画师请放在固定正面提示词中，排除项放在固定负面提示词中。插件不会自动补质量词或画风。');
         help('切换子菜单会保留草稿。保存时同时更新两组参数，已有图片可在主界面选择重绘。');
         save(next => {
             const novel = next.novel;
@@ -487,6 +488,7 @@ export function showSettings(container, theater, selected = 'general') {
         const common = add('副 API · 三类生图共用写法', 'textarea', prefs.tagGuide, { rows: 6, required: true, maxLength: 10000 });
         const prompts = Object.fromEntries(Object.entries(KINDS).map(([kind, label]) => [kind, add(`${label}提示词`, 'textarea', prefs.templates[kind], { rows: 7, required: true, maxLength: 10000 })]));
         help('插件逐人比较相邻段落的「角色空间状态」和「状态与衣着」。首次出现状态或任一项改变时触发立绘差分，跳过玩家。编排指导词只负责背景、CG 和舞台演出。需要新图时，一次生成全部 Tag。批量预览展示三类模板，实际只发送本次用到的模板。');
+        help('生图 Tag 只描述画面内容。下方预览会按已保存的 NovelAI 模型加入写法和限制。自定义模板也遵守相同限制。');
         const preview = node('details');
         preview.className = 'lv-advanced lv-prompt-preview';
         preview.append(node('summary', '预览发给副 API 的系统提示词'));
@@ -504,9 +506,10 @@ export function showSettings(container, theater, selected = 'general') {
             if (target.value === 'decision') {
                 output.value = composeDecisionPrompt(decision.value.trim() || DIRECTOR_GUIDE);
             } else if (target.value === 'batch') {
-                output.value = composeBatchTagPrompt(readTemplates(), guide);
+                const kinds = Object.keys(prompts);
+                output.value = composeBatchTagPrompt(readTemplates(), guide, kinds, kinds.map(kind => modelForKind(prefs.novel, kind)));
             } else {
-                output.value = composeTagPrompt(readTemplates()[target.value], guide, target.value);
+                output.value = composeTagPrompt(readTemplates()[target.value], guide, target.value, modelForKind(prefs.novel, target.value));
             }
         };
         const readTemplates = () => Object.fromEntries(Object.entries(prompts).map(([kind, field]) => [kind, field.value.trim() || DEFAULT_TEMPLATES[kind]]));
@@ -515,11 +518,15 @@ export function showSettings(container, theater, selected = 'general') {
         preview.append(target, output);
         form.append(preview);
         refresh();
-        action('载入新版默认提示词', () => {
-            decision.value = DIRECTOR_GUIDE;
+        const loadTagDefaults = () => {
             common.value = TAG_WRITING_GUIDE;
             for (const [kind, field] of Object.entries(prompts)) field.value = DEFAULT_TEMPLATES[kind];
             refresh();
+        };
+        action('仅载入默认生图提示词', loadTagDefaults);
+        action('载入全部默认提示词（含编排）', () => {
+            decision.value = DIRECTOR_GUIDE;
+            loadTagDefaults();
         });
         save(next => {
             next.fanworkRoster = rosterDrafts

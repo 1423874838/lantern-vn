@@ -1,4 +1,5 @@
-import { filterText, IMAGE_SIZES, QUALITY_TAGS, SAMPLERS, SCHEDULES } from './preferences.js';
+import { filterText, IMAGE_SIZES, SAMPLERS, SCHEDULES } from './preferences.js';
+import { contentTags } from './tag-writing.js';
 
 export const KINDS = { sprite: '立绘差分', background: '场景背景', cg: '剧情 CG' };
 export const MODELS = {
@@ -379,36 +380,27 @@ export function sanitizeNaiPrompt(input) {
     return input.trim().replace(/(?:,\s*|\s+)\d+(?:\.\d+)?$/u, '').trim();
 }
 
-// Background templates can repeat the entire fixed prefix, suffix and negative list.
-// Collapse only simple tags. Preserve the order and syntax of weighted groups.
-function backgroundTags(parts, tail = '') {
-    const unique = new Set();
-    const suffix = tail.split(',').map(tag => tag.trim()).filter(Boolean);
-    const tags = [];
-    for (const part of parts.filter(Boolean)) {
-        if (/[{}[\]]|::/.test(part)) { tags.push(part); continue; }
-        for (const tag of part.split(',').map(value => value.trim())) {
-            const key = tag.toLowerCase().replace(/\s+/g, ' ');
-            if (!key || unique.has(key) || suffix.includes(key)) continue;
-            unique.add(key);
-            tags.push(tag);
-        }
-    }
-    return [...tags, ...suffix].join(', ');
+// Insert only missing technical hints. Keep user-supplied strings intact,
+// including grouped weights, punctuation, repetitions and negative weights.
+function joinPrompt(fixed, content, hints = []) {
+    const parts = [fixed?.trim(), content?.trim()].filter(Boolean);
+    if (!hints.length) return parts.join(', ');
+    const present = new Set(parts.flatMap(part => part.toLowerCase().split(/,|[.!?](?:\s|$)/).map(tag => tag.trim())));
+    return [fixed?.trim(), ...hints.filter(tag => !present.has(tag)), content?.trim()].filter(Boolean).join(', ');
 }
 
 export function buildImageRequest(values, settings = {}) {
     const { kind, model, prompt, appearance, negative } = values;
     if (!Object.hasOwn(KINDS, kind) || !Object.hasOwn(MODELS, model)) throw new Error('请选择有效的素材类型和模型。');
-    if (!prompt?.trim()) throw new Error('请填写画面提示词。');
+    const content = sanitizeNaiPrompt(values.manual ? prompt : contentTags(prompt));
+    if (!content) throw new Error(values.manual ? '请填写画面提示词。' : '没有有效的画面内容，请先重新生成 Tag。');
     // Only V5 standing sprites request transparent alpha; CG and backgrounds are always opaque full scenes.
     const transparent = kind === 'sprite' && model.startsWith('nai-diffusion-5-');
     const nsfwCg = kind === 'cg' && Boolean(values.nsfwActive);
     const hints = {
-        sprite: ['solo, visual novel character sprite',
-            transparent ? 'transparent background, has alpha, no floor, no cast shadow' : 'simple background'],
-        background: ['no humans, scenery, detailed background, wide shot'],
-        cg: nsfwCg ? ['visual novel cg'] : ['visual novel cg, pov, first-person perspective'],
+        sprite: transparent ? ['solo', 'transparent background', 'has alpha'] : ['solo', 'simple background'],
+        background: ['scenery'],
+        cg: nsfwCg ? [] : ['pov', 'first-person perspective'],
     };
     const [width, height] = settings.sizes?.[kind] ?? SIZE[kind];
     if (![width, height].every(n => Number.isInteger(n) && n >= 64 && n <= 2048 && n % 64 === 0) || width * height > 3145728) {
@@ -418,27 +410,12 @@ export function buildImageRequest(values, settings = {}) {
     if (!Number.isInteger(seed) || seed < 0 || seed > 4294967295) throw new Error('种子必须是 0 到 4294967295 的整数。');
     const useBgPrompt = kind === 'background';
     const params = useBgPrompt && settings.backgroundParams ? settings.backgroundParams : settings;
-    const fixed = useBgPrompt ? settings.backgroundPositive?.trim() : settings.positive?.trim();
-    const base = kind === 'cg' ? [...hints.cg, fixed] : [fixed, ...hints[kind]];
-    const qualityTail = QUALITY_TAGS[model] || '';
-    const hasQuality = qualityTail && /masterpiece/i.test(prompt);
-    const positiveJoined = useBgPrompt
-        ? backgroundTags([...base, prompt.trim()], qualityTail)
-        : [...base, appearance?.trim(), prompt.trim(), !hasQuality && qualityTail].filter(Boolean).join(', ');
-    const baseNegative = useBgPrompt
-        ? (settings.backgroundNegative?.trim() ?? 'person, people, 1girl, 1boy, character, silhouette, crowd, portrait, text, watermark, signature, logo, ui, dialogue box, frame, border, comic, speech bubble, blurry, blurry background, depth of field, bokeh, deformed architecture, crooked walls, perspective error, sketch, flat color, unfinished, lowres, worst quality, bad quality, jpeg artifacts')
-        : (settings.negative?.trim() ?? 'lowres, artistic error, film grain, scan artifacts, worst quality, bad quality, jpeg artifacts, very displeasing, chromatic aberration, multiple views, logo, text, watermark, signature, speech bubble, comic, 4koma');
-    const negativeJoined = useBgPrompt ? backgroundTags([baseNegative, negative?.trim()]) : [
-        baseNegative,
-        kind === 'sprite' && 'scenery, detailed background, floor, cast shadow, multiple views, duplicate figures',
-        kind === 'cg' && (nsfwCg
-            ? 'transparent background, simple background, white background, 2koma, 4koma, multi-panel'
-            : 'transparent background, simple background, white background, third-person view, over-the-shoulder shot, reflection of the viewpoint character, 2koma, 4koma, multi-panel'),
-        negative?.trim(),
-    ].filter(Boolean).join(', ');
+    const fixed = useBgPrompt ? settings.backgroundPositive : settings.positive;
+    const fixedNegative = useBgPrompt ? settings.backgroundNegative : settings.negative;
+    const subject = values.manual && !useBgPrompt ? joinPrompt(appearance, content) : content;
     return {
-        prompt: sanitizeNaiPrompt(positiveJoined),
-        negative_prompt: sanitizeNaiPrompt(negativeJoined),
+        prompt: joinPrompt(fixed, subject, hints[kind]),
+        negative_prompt: joinPrompt(fixedNegative, values.manual ? negative : ''),
         model, width, height, seed, transparent, scale: params.scale ?? 5, steps: params.steps ?? 28,
         sampler: Object.hasOwn(SAMPLERS, params.sampler) ? params.sampler : 'k_euler_ancestral',
         scheduler: model.startsWith('nai-diffusion-5-') ? 'karras' : SCHEDULES.includes(params.scheduler) ? params.scheduler : 'karras',

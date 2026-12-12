@@ -55,9 +55,10 @@ test('keep the two sets of prompt and sampling settings independent for the same
     assert.equal(bg.parameters.v4_negative_prompt.caption.base_caption, bg.parameters.negative_prompt);
     assert.equal(bg.input,bg.parameters.v4_prompt.caption.base_caption);
     assert.match(bg.input,/ink style/);
-    assert.match(bg.input,/location, very aesthetic, masterpiece, no text$/);
-    assert.equal(bg.input.match(/scenery/g).length,1);
-    assert.equal(bg.input.match(/masterpiece/g).length,1);
+    assert.equal(bg.input, 'ink style, scenery, palace');
+    assert.equal(bg.parameters.qualityToggle, false);
+    assert.equal(cg.parameters.negative_prompt, 'char exclusion');
+    assert.doesNotMatch(cg.input, /masterpiece|visual novel/i);
     const sprite = novelPacket(buildImageRequest({ kind:'sprite', prompt:'smile', model:novel.spriteModel, seed:1 },config));
     assert.equal(sprite.parameters.straight_alpha,true);
     assert.equal(sprite.parameters.steps,17);

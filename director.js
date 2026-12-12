@@ -1,5 +1,6 @@
 import { artworkFor, EMOTE_TYPES, FX_TYPES, isViewerName, MOTION_TYPES, normalizeLabel, WEATHER_TYPES } from './story.js';
-import { composeBatchTagPrompt, composeDecisionPrompt, composeTagPrompt } from './preferences.js';
+import { composeBatchTagPrompt, composeDecisionPrompt, composeTagPrompt, modelForKind } from './preferences.js';
+import { contentTags } from './tag-writing.js';
 import { spriteChanges, spriteStates } from './sprite-state.js';
 
 const text = (value, limit = 200) => typeof value === 'string' ? value.trim().slice(0, limit) : '';
@@ -404,6 +405,13 @@ export async function planReply(completion, segments, state, memory, kinds, sign
     return plan;
 }
 
+function priorContent(prior) {
+    return prior && {
+        appearance: contentTags(prior.appearance).slice(0, 1000),
+        tags: contentTags(prior.tags).slice(0, 1500),
+    };
+}
+
 export async function makeBatchTags(completion, requests, signal, {
     templates, guide, memory, viewer = '', fanworkRoster = [], cardHints = [], worldInfo = null,
 } = {}) {
@@ -423,18 +431,16 @@ export async function makeBatchTags(completion, requests, signal, {
             if (prior && !priorIds.has(prior.id)) {
                 const id = 'p' + (priorIds.size + 1);
                 priorIds.set(prior.id, id);
-                priorSprites[id] = {
-                    appearance: prior.recipe.appearance?.slice(0, 1000), tags: prior.recipe.prompt?.slice(0, 1500),
-                };
+                priorSprites[id] = priorContent({ appearance: prior.recipe.appearance, tags: prior.recipe.prompt });
             }
         }
         return {
-            id: 't' + (index + 1), kind: item.kind, targetModel: model, acceptedChange: tagVisual(item.visual),
+            id: 't' + (index + 1), kind: item.kind, targetModel: model || modelForKind(null, item.kind), acceptedChange: tagVisual(item.visual),
             segmentId: segmentIds.get(segment.id), priorSprite: priorIds.get(prior?.id),
             camera: item.kind === 'cg' ? (item.visual.nsfwActive ? 'third-person-allowed' : 'first-person') : undefined,
         };
     });
-    const raw = await completion(composeBatchTagPrompt(templates, guide, kinds), {
+    const raw = await completion(composeBatchTagPrompt(templates, guide, kinds, tasks.map(task => task.targetModel)), {
         viewer: { name: viewer }, visualMemory: memory, worldInfo: worldInfo || undefined,
         cardHints: kinds.some(kind => kind !== 'background') ? cardHints.slice(0, 8) : undefined,
         fanworkRoster: roster.size ? [...roster] : undefined, priorSprites: priorIds.size ? priorSprites : undefined,
@@ -444,11 +450,11 @@ export async function makeBatchTags(completion, requests, signal, {
     const rows = orderedResults(parseJson(raw)?.tags, tasks.map(task => task.id), '批量标签');
     // Validate the complete set before saving any tags or spending Anlas.
     return new Map(rows.map((row, i) => {
-        if (typeof row.positive !== 'string' || !row.positive.trim()
-            || (row.kind != null && row.kind !== tasks[i].kind)) {
-            throw new Error('任务 ' + row.id + ' 的标签或素材类型无效。');
+        const positive = contentTags(text(row.positive, 3500));
+        if (!positive || (row.kind != null && row.kind !== tasks[i].kind)) {
+            throw new Error('任务 ' + row.id + ' 的画面内容或素材类型无效，请检查 Tag 后重试。');
         }
-        return [requests[i].item.id, { positive: text(row.positive, 3500) }];
+        return [requests[i].item.id, { positive }];
     }));
 }
 
@@ -456,24 +462,25 @@ export async function makeTags(completion, template, item, segment, memory, sign
     const { fanworkRoster = [], cardHints = [], model = '', worldInfo = null } = options;
     const fanworkMatch = item.kind === 'sprite' ? matchFanwork(item.visual?.actor, fanworkRoster) : null;
     const nsfwCg = item.kind === 'cg' && Boolean(item.visual?.nsfwActive);
-    const raw = await completion(composeTagPrompt(template, guide, item.kind), {
+    const targetModel = model || modelForKind(null, item.kind);
+    const raw = await completion(composeTagPrompt(template, guide, item.kind, targetModel), {
         kind: item.kind,
-        targetModel: model || undefined,
+        targetModel,
         acceptedChange: tagVisual(item.visual),
         fanworkMatch: fanworkMatch || undefined,
         fanworkRoster: item.kind === 'cg' ? fanworkRoster.slice(0, 24) : undefined,
         cardHints: item.kind !== 'background' ? cardHints.slice(0, 8) : undefined,
         visualMemory: memory,
         worldInfo: worldInfo || undefined,
-        priorSprite,
+        priorSprite: priorContent(priorSprite),
         spatialState: segment.spatialState || undefined,
         appearanceState: segment.appearanceState || undefined,
         viewer: { name: viewer, camera: item.kind === 'cg' ? (nsfwCg ? 'third-person-allowed' : 'first-person') : undefined },
         text: segment.text.slice(0, 2800),
     }, signal);
     const parsed = parseJson(raw);
-    const positive = text(parsed?.positive, 3500);
-    if (!positive) throw new Error('副 API 没有生成有效的正面标签。');
+    const positive = contentTags(text(parsed?.positive, 3500));
+    if (!positive) throw new Error('副 API 未返回有效的画面内容，请检查 Tag 后重试。');
     return { positive };
 }
 
