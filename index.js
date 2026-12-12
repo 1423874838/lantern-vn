@@ -1420,7 +1420,19 @@ class Theater {
             this.setSkip(false);
             this.ui.drawerTitle.textContent = paneTitles[name];
             if (name === 'history') this.renderHistory();
-            if (name === 'direction') this.renderDirection();
+            if (name === 'direction') {
+                this.renderDirection();
+                // Only jump on open. Progress updates must not steal a manual scroll.
+                const pane = this.ui.directionPane;
+                const card = pane.querySelector('.lv-dir-segment[data-current="true"]');
+                pane.scrollTop = 0;
+                if (card) {
+                    const top = card.getBoundingClientRect().top - pane.getBoundingClientRect().top;
+                    if (top + card.offsetHeight > pane.clientHeight) {
+                        pane.scrollTop = top - Math.max(12, (pane.clientHeight - card.offsetHeight) / 2);
+                    }
+                }
+            }
             if (name === 'redraw') this.renderRedraw();
             if (name === 'library') this.renderLibrary();
             if (name === 'studio') this.syncForm();
@@ -1439,7 +1451,7 @@ class Theater {
         const jobKey = segments.length ? segments[0].id.replace(/:\d+$/, '') : null;
         const job = jobKey ? session?.room?.direction?.[jobKey] : null;
         const isRunning = Boolean(this.directionRequest && (!this.activeDirectionJobKey || this.activeDirectionJobKey === jobKey));
-        const activeFrameId = this.frame()?.id;
+        const activeFrameId = this.frame()?.role === 'choices' ? segments.at(-1)?.id : this.frame()?.id;
         const assets = this.library();
         const enabledRegex = this.demo ? 0 : (this.settings.regex || []).filter(rule => rule.enabled && rule.pattern).length;
 
