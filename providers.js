@@ -30,7 +30,7 @@ async function proxyRequest(context, target, key, body, signal, request) {
 export async function sideCompletion(context, profile, system, data, signal, options = {}) {
     if (!profile || !profile.model?.trim()) throw new Error('请在「设置 → 副 API」保存并选用一个模型配置。');
     const payload = {
-        model: profile.model.trim(), stream: false, temperature: 0.2, max_tokens: options.maxTokens || 2200,
+        model: profile.model.trim(), stream: false, temperature: 0.2, max_tokens: options.maxTokens || 4096,
         messages: [{ role: 'system', content: system }, { role: 'user', content: JSON.stringify(data) }],
     };
     let response;
@@ -42,9 +42,22 @@ export async function sideCompletion(context, profile, system, data, signal, opt
     }
     if (!response.ok) throw new Error(`副 API 请求失败（HTTP ${response.status}）。请检查地址、模型、密钥和宿主授权。`);
     const dataOut = await response.json();
-    const content = dataOut.choices?.[0]?.message?.content;
-    const text = typeof content === 'string' ? content : Array.isArray(content) ? content.map(part => part?.text || '').join('') : '';
-    if (!text.trim()) throw new Error('副 API 没有返回有效文本。');
+    const choice = dataOut?.choices?.[0];
+    const message = choice?.message;
+    const content = message?.content ?? choice?.text ?? dataOut?.output_text ?? '';
+    let text = typeof content === 'string'
+        ? content
+        : Array.isArray(content)
+            ? content.map(part => (typeof part === 'string' ? part : part?.text || part?.content || '')).join('')
+            : '';
+    if (!text.trim() && typeof message?.reasoning_content === 'string') {
+        const jsonMatch = message.reasoning_content.match(/\{[\s\S]*\}/);
+        if (jsonMatch) text = jsonMatch[0];
+    }
+    if (!text.trim()) {
+        const reason = choice?.finish_reason ? `（finish_reason: ${choice.finish_reason}）` : '';
+        throw new Error(`副 API 没有返回有效文本${reason}。`);
+    }
     return text.trim();
 }
 

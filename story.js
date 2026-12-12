@@ -23,6 +23,29 @@ const spokenBlock = /<([\p{L}\p{N}_][\p{L}\p{M}\p{N}_ .·'’\-]{0,63}|\{\{\s*us
 const controls = /<(think|analysis|ta_time|bbs_start|bbs_end|bbi_image|ournotes)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
 const detailsBlockPattern = /<details\b[^>]*>\s*<summary\b[^>]*>([\s\S]*?)<\/summary\s*>([\s\S]*?)(?:<\/details\s*>|(?=<details\b)|$)/gi;
 const stateMarkerPattern = /\[\[__lv_state__(spatial|appearance):(\d+)__\]\]/g;
+const choicesBlockPattern = /<ta_choices\b[^>]*>([\s\S]*?)<\/ta_choices\s*>/gi;
+const choiceTagMeta = {
+    ta_plot: { kind: 'plot', label: '剧情' },
+    ta_bond: { kind: 'bond', label: '羁绊' },
+    ta_fun: { kind: 'fun', label: '趣味' },
+    ta_explore: { kind: 'explore', label: '探索' },
+};
+
+function extractChoices(input) {
+    const choices = [];
+    const stripped = String(input ?? '').replace(choicesBlockPattern, (_, inner) => {
+        const tagPattern = /<(ta_[a-z0-9_]+)\b[^>]*>([\s\S]*?)<\/\1\s*>/gi;
+        for (const match of inner.matchAll(tagPattern)) {
+            const tag = match[1].toLowerCase();
+            const text = cleanStateContent(match[2]);
+            if (!text) continue;
+            const meta = choiceTagMeta[tag] || { kind: tag.replace(/^ta_/, ''), label: '选项' };
+            choices.push({ kind: meta.kind, label: meta.label, text });
+        }
+        return '';
+    });
+    return { text: stripped, choices };
+}
 
 function cleanStateContent(raw) {
     return String(raw ?? '')
@@ -178,7 +201,8 @@ export function buildStory(messages, otherActors = [], viewer = '') {
         repeats.set(key, occurrence + 1);
         const role = source.is_user ? 'player' : 'actor';
         const stateStore = [];
-        const text = sourceText(source.mes, stateStore);
+        const { text: withoutChoices, choices: replyChoices } = extractChoices(source.mes);
+        const text = sourceText(withoutChoices, stateStore);
         let part = 0;
         let segmentOffset = 0;
         let end = 0;
@@ -261,6 +285,24 @@ export function buildStory(messages, otherActors = [], viewer = '') {
         }
         push(text.slice(end));
         if (!part && hasVisualCue) push('（场景切换）');
+        if (role === 'actor' && replyChoices.length) {
+            frames.push({
+                id: `${key}-${occurrence}:choices`,
+                message,
+                segment: segmentOffset,
+                speaker: '',
+                role: 'choices',
+                sourceRole: 'choices',
+                actor: recentSpeaker,
+                text: '',
+                choices: replyChoices,
+                background, sprite, cg,
+                weather, screenFilter,
+                fx: null, motion: null, emote: null,
+                exit: null, transition: false,
+                spatialState, appearanceState,
+            });
+        }
     }
     return frames;
 }
@@ -309,15 +351,19 @@ export function buildImageRequest(values, settings = {}) {
     }
     const seed = values.seed === '' || values.seed == null ? crypto.getRandomValues(new Uint32Array(1))[0] : Number(values.seed);
     if (!Number.isInteger(seed) || seed < 0 || seed > 4294967295) throw new Error('种子必须是 0 到 4294967295 的整数。');
-    const fixed = settings.positive?.trim();
+    const useBgPrompt = kind === 'background' || /^nai-diffusion-4/i.test(model);
+    const fixed = useBgPrompt ? settings.backgroundPositive?.trim() : settings.positive?.trim();
     const base = kind === 'cg' ? [...hints.cg, fixed] : [fixed, ...hints[kind]];
     const qualityTail = QUALITY_TAGS[model] || '';
     const hasQuality = qualityTail && /masterpiece/i.test(prompt);
     const positiveJoined = [...base, kind !== 'background' && appearance?.trim(), prompt.trim(), !hasQuality && qualityTail].filter(Boolean).join(', ');
+    const baseNegative = useBgPrompt
+        ? (settings.backgroundNegative?.trim() ?? 'person, people, 1girl, 1boy, character, silhouette, crowd, portrait, text, watermark, signature, logo, ui, dialogue box, frame, border, comic, speech bubble, blurry, blurry background, depth of field, bokeh, deformed architecture, crooked walls, perspective error, sketch, flat color, unfinished, lowres, worst quality, bad quality, jpeg artifacts')
+        : (settings.negative?.trim() ?? 'lowres, artistic error, film grain, scan artifacts, worst quality, bad quality, jpeg artifacts, very displeasing, chromatic aberration, multiple views, logo, text, watermark, signature, speech bubble, comic, 4koma');
     const negativeJoined = [
-        settings.negative?.trim() ?? 'lowres, artistic error, film grain, scan artifacts, worst quality, bad quality, jpeg artifacts, very displeasing, chromatic aberration, multiple views, logo, text, watermark, signature, speech bubble, comic, 4koma',
+        baseNegative,
         kind === 'sprite' && 'scenery, detailed background, floor, cast shadow, multiple views, duplicate figures',
-        kind === 'background' && 'person, people, character, silhouette, crowd, 1girl, 1boy, portrait, blurry, depth of field, bokeh',
+        kind === 'background' && !useBgPrompt && 'person, people, character, silhouette, crowd, 1girl, 1boy, portrait, blurry, depth of field, bokeh',
         kind === 'cg' && (nsfwCg
             ? 'transparent background, simple background, white background, 2koma, 4koma, multi-panel'
             : 'transparent background, simple background, white background, third-person view, over-the-shoulder shot, reflection of the viewpoint character, 2koma, 4koma, multi-panel'),

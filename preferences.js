@@ -465,6 +465,8 @@ export function defaultPreferences() {
         novel: {
             positive: '',
             negative: 'lowres, artistic error, film grain, scan artifacts, worst quality, bad quality, jpeg artifacts, very displeasing, chromatic aberration, dithering, halftone, screentone, multiple views, logo, too many watermarks, negative space, blank page, text, watermark, signature, speech bubble, comic, 4koma',
+            backgroundPositive: '',
+            backgroundNegative: 'person, people, 1girl, 1boy, character, silhouette, crowd, portrait, text, watermark, signature, logo, ui, dialogue box, frame, border, comic, speech bubble, blurry, blurry background, depth of field, bokeh, deformed architecture, crooked walls, perspective error, sketch, flat color, unfinished, lowres, worst quality, bad quality, jpeg artifacts',
             model: 'nai-diffusion-4-5-full',
             spriteModel: 'nai-diffusion-5-full',
             cgModel: 'nai-diffusion-5-full',
@@ -503,6 +505,8 @@ export function normalizePreferences(input) {
     const novel = {
         ...defaults.novel,
         ...savedNovel,
+        backgroundPositive: typeof savedNovel.backgroundPositive === 'string' ? savedNovel.backgroundPositive : defaults.novel.backgroundPositive,
+        backgroundNegative: typeof savedNovel.backgroundNegative === 'string' ? savedNovel.backgroundNegative : defaults.novel.backgroundNegative,
         spriteModel: savedNovel.spriteModel || defaults.novel.spriteModel,
         cgModel: savedNovel.cgModel || defaults.novel.cgModel,
         backgroundModel: migratedBgModel,

@@ -75,7 +75,7 @@ export function showSettings(container, theater, selected = 'general') {
         const stageEffects = add('启用 Galgame 演出特效（转场、震动、闪光、立绘动作与情绪气泡）', 'checkbox', prefs.stageEffects);
         const ambientParticles = add('启用环境氛围粒子（雨丝、飘雪、落樱、萤火、光尘）', 'checkbox', prefs.ambientParticles);
         const autoInferEffects = add('自动从台词与场景推断轻量演出与天气', 'checkbox', prefs.autoInferEffects);
-        const auto = add('自动编排新回复并生图', 'checkbox', prefs.auto);
+        const auto = add('自动编排并生图（酒馆正文输出完成后自动调用副 API 编排并调用 NovelAI 生图）', 'checkbox', prefs.auto);
         const useBook = add('读取柏宝书的人物和场景资料', 'checkbox', prefs.useBook);
         const selectedWorldbooks = new Set(prefs.worldbooks || []);
         const wbBox = node('details');
@@ -190,8 +190,10 @@ export function showSettings(container, theater, selected = 'general') {
         save(next => { validate(); next.regex = drafts; });
     } else if (selected === 'novel') {
         const options = prefs.novel;
-        const positive = add('固定正面提示词', 'textarea', options.positive, { rows: 3, maxLength: 2500 });
-        const negative = add('固定负面提示词', 'textarea', options.negative, { rows: 3, maxLength: 2500 });
+        const positive = add('立绘 / CG 固定正面提示词（V5）', 'textarea', options.positive, { rows: 3, maxLength: 2500 });
+        const negative = add('立绘 / CG 固定负面提示词（V5）', 'textarea', options.negative, { rows: 3, maxLength: 2500 });
+        const backgroundPositive = add('场景背景固定正面提示词（V4 / V4.5）', 'textarea', options.backgroundPositive, { rows: 3, maxLength: 2500 });
+        const backgroundNegative = add('场景背景固定负面提示词（V4 / V4.5）', 'textarea', options.backgroundNegative, { rows: 3, maxLength: 2500 });
         const spriteModel = add('立绘模型（V5 原生透明底）', 'select', options.spriteModel, { options: Object.fromEntries(Object.entries(MODELS).filter(([id]) => isV5(id))) });
         const cgModel = add('角色 CG 模型（默认 V5）', 'select', options.cgModel, { options: MODELS });
         const backgroundModel = add('场景背景模型（默认 V4.5）', 'select', options.backgroundModel, { options: MODELS });
@@ -210,6 +212,7 @@ export function showSettings(container, theater, selected = 'general') {
             saveKey('novelai', key.value.trim(), remember.checked);
             next.novel = {
                 positive: positive.value.trim(), negative: negative.value.trim(),
+                backgroundPositive: backgroundPositive.value.trim(), backgroundNegative: backgroundNegative.value.trim(),
                 model: backgroundModel.value,
                 spriteModel: spriteModel.value,
                 cgModel: cgModel.value,

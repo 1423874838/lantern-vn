@@ -32,7 +32,9 @@ const markup = `
         <div class="lv-vignette"></div>
         <div class="lv-fx-overlay" data-ui="fxOverlay" aria-hidden="true"></div>
         <div class="lv-scene"><span class="lv-live-dot"></span><span data-ui="scene"></span></div>
+        <div class="lv-progress-pill" data-ui="progress" aria-live="polite" hidden><span class="lv-progress-dot" aria-hidden="true"></span><span data-ui="progressText"></span></div>
         <button type="button" data-action="hideCg" class="lv-hide-cg" hidden>隐藏 CG</button>
+        <div class="lv-choices" data-ui="choices" role="group" aria-label="剧情选项" hidden></div>
         <div class="lv-story-area">
             <section class="lv-dialogue" data-ui="dialogue" aria-label="当前台词">
                 <span class="lv-speaker" data-ui="speaker"></span>
@@ -347,7 +349,7 @@ class Theater {
 
     currentDirectionFloor() {
         const current = this.frame();
-        if (current?.sourceRole === 'actor') return current.message;
+        if (current?.sourceRole === 'actor' || current?.sourceRole === 'choices') return current.message;
         const latest = this.frames.findLast(frame => frame.sourceRole === 'actor');
         return latest?.message ?? current?.message ?? null;
     }
@@ -433,8 +435,10 @@ class Theater {
         };
         let job = structuredClone(session.room.direction?.[jobKey]);
         try {
+            // 阶段 1：编排中
             if (!job) {
-                this.announce(`正在判定 ${segments.length} 段正文的演出变化…`);
+                this.setProgress('编排中…');
+                this.announce(`编排中：正在判定 ${segments.length} 段正文的演出变化…`);
                 const previous = visualState(this.frames, origin, session.room.direction);
                 const memory = bookAt(floor, settings.useBook);
                 const worldInfo = await this.host.readWorldbooks(settings.worldbooks, segments.map(s => s.text));
@@ -451,9 +455,13 @@ class Theater {
                 if (manual) this.announce('本回复已编排完成。如需重新编排，请先点击「取消当前编排」。');
                 return;
             }
+
             const memory = bookAt(floor, settings.useBook);
             const worldInfo = await this.host.readWorldbooks(settings.worldbooks, segments.map(s => s.text));
-            for (const [i, item] of job.plan.entries()) {
+
+            // 预筛选：跳过玩家自身立绘、复用已有素材，得到实际需要生成的新图列表
+            const pendingItems = [];
+            for (const item of job.plan) {
                 if (this.discardedJobs.has(jobKey)) throw new DOMException('Aborted', 'AbortError');
                 signal.throwIfAborted();
                 if (job.done[item.id]) continue;
@@ -470,40 +478,86 @@ class Theater {
                     assetId = candidate.id;
                     (job.reused ||= []).push(item.id);
                 }
-                if (!assetId) {
+                if (assetId) {
+                    job.done[item.id] = assetId;
+                    await commit(job);
+                } else {
+                    pendingItems.push(item);
+                }
+            }
+
+            const totalNeeded = pendingItems.length;
+
+            // 阶段 2：Tag 生成中（仅调用副 API）
+            if (totalNeeded > 0) {
+                let doneTags = pendingItems.filter(item => Boolean(job.tags[item.id])).length;
+                this.setProgress(`Tag 生成中 (${doneTags}/${totalNeeded})`);
+                for (const item of pendingItems) {
+                    if (this.discardedJobs.has(jobKey)) throw new DOMException('Aborted', 'AbortError');
+                    signal.throwIfAborted();
+                    if (job.tags[item.id]) continue;
                     const segment = segments.find(value => value.id === item.frame);
                     if (!segment) throw new Error('正文分段已变化，请保持原来的正则设置后重试。');
                     const kind = item.kind;
                     const model = modelForKind(settings.novel, kind);
-                    this.announce(`正在生成${KINDS[kind]}（${i + 1}/${job.plan.length}）…`);
+                    this.setProgress(`Tag 生成中 (${doneTags}/${totalNeeded})`);
                     const priorId = kind === 'sprite' ? previousSpriteId(this.frames, item, this.session()?.room ?? {}) : null;
                     const prior = this.host.library().find(asset => asset.id === priorId)?.recipe;
-                    if (!job.tags[item.id]) {
-                        const priorSprite = prior ? { appearance: prior.appearance?.slice(0, 1000), tags: prior.prompt?.slice(0, 1500) } : null;
-                        const tags = await makeTags(complete, settings.templates[kind], item, segment, memory, signal, priorSprite, settings.tagGuide, viewer, {
+                    const priorSprite = prior ? { appearance: prior.appearance?.slice(0, 1000), tags: prior.prompt?.slice(0, 1500) } : null;
+                    let tags;
+                    try {
+                        tags = await makeTags(complete, settings.templates[kind], item, segment, memory, signal, priorSprite, settings.tagGuide, viewer, {
                             fanworkRoster: settings.fanworkRoster, cardHints, model, worldInfo,
                         });
-                        const lockedSeed = kind === 'sprite'
-                            ? (actorSpriteSeed(item.visual.actor, this.session()?.room ?? {}, this.host.library()) ?? prior?.seed ?? crypto.getRandomValues(new Uint32Array(1))[0])
-                            : crypto.getRandomValues(new Uint32Array(1))[0];
-                        job.tags[item.id] = { ...tags, seed: lockedSeed };
-                        await commit(job, kind === 'sprite' ? { actorKey: normalizeLabel(item.visual.actor), seed: lockedSeed } : null);
+                    } catch (err) {
+                        if (signal.aborted) throw err;
+                        throw new Error(`Tag 生成失败（第 ${doneTags + 1}/${totalNeeded} 张 · ${KINDS[kind]}）：${err.message}`);
                     }
+                    const lockedSeed = kind === 'sprite'
+                        ? (actorSpriteSeed(item.visual.actor, this.session()?.room ?? {}, this.host.library()) ?? prior?.seed ?? crypto.getRandomValues(new Uint32Array(1))[0])
+                        : crypto.getRandomValues(new Uint32Array(1))[0];
+                    job.tags[item.id] = { ...tags, seed: lockedSeed };
+                    doneTags += 1;
+                    await commit(job, kind === 'sprite' ? { actorKey: normalizeLabel(item.visual.actor), seed: lockedSeed } : null);
+                    this.setProgress(`Tag 生成中 (${doneTags}/${totalNeeded})`);
+                    if (this.drawer === 'direction') this.renderDirection();
+                }
+
+                // 阶段 3：NAI 出图中（仅调用 NovelAI 接口，绝不再调用副 API）
+                let doneImages = 0;
+                this.setProgress(`NAI 出图中 (${doneImages}/${totalNeeded})`);
+                for (const item of pendingItems) {
+                    if (this.discardedJobs.has(jobKey)) throw new DOMException('Aborted', 'AbortError');
+                    signal.throwIfAborted();
+                    if (job.done[item.id]) { doneImages += 1; continue; }
+                    const kind = item.kind;
+                    const model = modelForKind(settings.novel, kind);
                     const tags = job.tags[item.id];
+                    if (!tags?.positive) throw new Error(`第 ${doneImages + 1}/${totalNeeded} 张缺少生图 Tag，请重试。`);
                     const label = (item.visual.moment || item.visual.location || [item.visual.actor, item.visual.expression || item.visual.action || item.visual.outfit].join(' · ')).slice(0, 64);
                     const recipe = { kind, label, actor: item.visual.actor || '', prompt: tags.positive, negative: tags.negative, seed: tags.seed, model, ...(item.visual.nsfwActive ? { nsfwActive: true } : {}) };
-                    const payload = buildImageRequest(recipe, settings.novel);
-                    const image = await this.host.generate(payload, signal);
-                    signal.throwIfAborted();
-                    const url = await this.host.saveImage(image, signal);
-                    signal.throwIfAborted();
-                    this.host.addAsset({ id: item.assetId, kind, label, actor: recipe.actor, url, recipe,
-                        visual: describeVisual(kind, item.visual) });
-                    assetId = item.assetId;
+                    this.setProgress(`NAI 出图中 (${doneImages}/${totalNeeded})`);
+                    try {
+                        const payload = buildImageRequest(recipe, settings.novel);
+                        const image = await this.host.generate(payload, signal);
+                        signal.throwIfAborted();
+                        const url = await this.host.saveImage(image, signal);
+                        signal.throwIfAborted();
+                        this.host.addAsset({ id: item.assetId, kind, label, actor: recipe.actor, url, recipe,
+                            visual: describeVisual(kind, item.visual) });
+                    } catch (err) {
+                        if (signal.aborted) throw err;
+                        throw new Error(`NAI 出图失败（第 ${doneImages + 1}/${totalNeeded} 张 · ${KINDS[kind]}）：${err.message}`);
+                    }
+                    job.done[item.id] = item.assetId;
+                    doneImages += 1;
+                    await commit(job);
+                    this.setProgress(`NAI 出图中 (${doneImages}/${totalNeeded})`);
+                    this.paint();
+                    if (this.drawer === 'direction') this.renderDirection();
                 }
-                job.done[item.id] = assetId;
-                await commit(job);
             }
+
             job.complete = true;
             await commit(job);
             const reused = job.reused?.length || 0;
@@ -516,6 +570,7 @@ class Theater {
             }
         } finally {
             const wasDiscarded = this.discardedJobs.has(jobKey);
+            this.setProgress('');
             this.directionRequest = null;
             this.activeDirectionJobKey = null;
             if (wasDiscarded) {
@@ -695,16 +750,49 @@ class Theater {
         this.ui.title.textContent = session?.title || '未打开聊天';
         this.ui.title.title = this.ui.title.textContent;
         this.ui.source.textContent = this.demo ? '示例剧本' : session?.actor || '当前酒馆聊天';
-        this.ui.speaker.textContent = frame?.speaker || '';
-        this.ui.speaker.hidden = !frame?.speaker;
-        this.ui.line.dataset.role = frame?.role || 'narration';
+        const isChoicePage = frame?.role === 'choices' && Array.isArray(frame.choices) && frame.choices.length > 0;
+        this.ui.stage.dataset.hasChoices = String(isChoicePage);
+        this.ui.dialogue.hidden = isChoicePage;
+        if (this.ui.choices) {
+            this.ui.choices.hidden = !isChoicePage;
+            if (isChoicePage) {
+                this.stopTypewriter(false);
+                if (frameChanged || !this.ui.choices.children.length) {
+                    this.ui.choices.replaceChildren(...frame.choices.map((choice, idx) => {
+                        const btn = element('button', 'lv-choice-btn');
+                        btn.type = 'button';
+                        btn.dataset.choiceKind = choice.kind || 'option';
+                        const badge = element('span', 'lv-choice-badge', choice.label || `选项 ${idx + 1}`);
+                        const body = element('span', 'lv-choice-text', choice.text);
+                        btn.append(badge, body);
+                        btn.onclick = () => {
+                            for (const peer of this.ui.choices.querySelectorAll('.lv-choice-btn')) {
+                                peer.dataset.selected = String(peer === btn);
+                            }
+                            this.ui.input.value = choice.text;
+                            this.ui.input.focus();
+                            this.announce('已将选项填入下方输入框，点击右侧「发送」即可提交。');
+                        };
+                        return btn;
+                    }));
+                }
+            } else {
+                this.ui.choices.replaceChildren();
+            }
+        }
 
-        const fullText = frame?.text || (session ? '此处还没有可播放的台词。' : '请回到酒馆选择一个角色或群聊。');
-        if (frameChanged) {
-            this.renderLineText(fullText);
-        } else if (!this.typing) {
-            this.ui.line.textContent = fullText;
-            this.ui.arrow.classList.toggle('lv-arrow-ready', this.cursor < this.frames.length - 1);
+        if (!isChoicePage) {
+            this.ui.speaker.textContent = frame?.speaker || '';
+            this.ui.speaker.hidden = !frame?.speaker;
+            this.ui.line.dataset.role = frame?.role || 'narration';
+
+            const fullText = frame?.text || (session ? '此处还没有可播放的台词。' : '请回到酒馆选择一个角色或群聊。');
+            if (frameChanged) {
+                this.renderLineText(fullText);
+            } else if (!this.typing) {
+                this.ui.line.textContent = fullText;
+                this.ui.arrow.classList.toggle('lv-arrow-ready', this.cursor < this.frames.length - 1);
+            }
         }
 
         this.ui.counter.textContent = `${frame ? this.cursor + 1 : 0} / ${this.frames.length}`;
@@ -928,11 +1016,17 @@ class Theater {
     queueAuto() {
         clearTimeout(this.autoTimer);
         if (!this.auto || this.drawer || !this.frame() || this.typing) return;
-        if (this.cursor >= this.frames.length - 1) {
+        if (this.cursor >= this.frames.length - 1 || this.frame()?.role === 'choices') {
             this.setAuto(false);
             return;
         }
         this.autoTimer = setTimeout(() => this.jump(this.cursor + 1), Math.min(16000, this.settings.autoplayMs + 68 * this.frame().text.length));
+    }
+
+    setProgress(message) {
+        if (!this.ui.progress) return;
+        this.ui.progress.hidden = !message;
+        if (this.ui.progressText) this.ui.progressText.textContent = message || '';
     }
 
     announce(message) {
@@ -979,7 +1073,9 @@ class Theater {
             this.setUiHidden(false);
             return;
         }
-        const control = event.target.closest('[data-action], [data-filter]');
+        const target = event.target instanceof Element ? event.target : event.target?.parentElement;
+        if (!target) return;
+        const control = target.closest('[data-action], [data-filter]');
         const action = control?.dataset.action;
         if (control?.dataset.filter) {
             this.filter = control.dataset.filter;
@@ -1004,7 +1100,7 @@ class Theater {
         else if (action === 'cancelImage') this.imageRequest?.abort();
         else if (action === 'save') void this.savePending();
         else if (action === 'discard' && !this.saving) { this.pending = null; this.renderPending(); }
-        else if (!control && !this.drawer && event.target.closest('.lv-stage')) {
+        else if (!control && !this.drawer && !target.closest('.lv-top, .lv-footer, .lv-drawer, .lv-scrim, .lv-progress-pill, button, input, textarea, select, a, label, summary, [contenteditable]')) {
             this.advance();
         }
     }
@@ -1087,7 +1183,20 @@ class Theater {
             this.renderDirection();
         });
         stateToggleBtn.setAttribute('aria-pressed', String(this.showDirectionStates));
-        bar.append(runBtn, cancelBtn, stateToggleBtn);
+        const autoWrap = element('label', 'lv-dir-auto-toggle');
+        const autoCheck = element('input');
+        autoCheck.type = 'checkbox';
+        autoCheck.checked = Boolean(this.settings.auto);
+        autoCheck.disabled = this.demo;
+        autoCheck.onchange = () => {
+            this.savePreferences({ ...this.settings, auto: autoCheck.checked });
+            this.announce(autoCheck.checked
+                ? '已开启「自动编排并生图」：酒馆正文输出完成后将自动调用副 API 编排并调用 NovelAI 生图。'
+                : '已关闭「自动编排并生图」：后续回复将改为手动点击编排。');
+            if (this.drawer === 'direction') this.renderDirection();
+        };
+        autoWrap.append(autoCheck, element('span', '', '自动编排并生图'));
+        bar.append(runBtn, cancelBtn, stateToggleBtn, autoWrap);
 
         if (!session || !segments.length) {
             pane.replaceChildren(bar, element('p', 'lv-empty', this.demo ? '演示模式内置固定剧本，切回真实聊天后可查看正则正文与副 API 编排结果。' : '当前聊天还没有可编排的角色回复。'));
@@ -1290,7 +1399,7 @@ ${tag.negative || ''}`),
             const row = button('', () => { this.jump(index); this.openPane(null); });
             row.className = 'lv-history-row';
             row.toggleAttribute('aria-current', index === this.cursor);
-            row.append(element('strong', '', frame.speaker || (frame.role === 'inner' ? '内心话' : '旁白')), element('span', '', frame.text));
+            row.append(element('strong', '', frame.role === 'choices' ? '分支选项' : (frame.speaker || (frame.role === 'inner' ? '内心话' : '旁白'))), element('span', '', frame.role === 'choices' ? (frame.choices || []).map(c => c.text).join(' / ') : frame.text));
             return row;
         });
         list.replaceChildren(...(maxPage ? [pager, ...rows] : rows));
