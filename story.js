@@ -20,9 +20,9 @@ export const EMOTE_TYPES = new Set(['shock', 'heart', 'sweat', 'anger', 'questio
 
 const cuePattern = /\[\[(bg|background|sprite|cg|fx|weather|motion|emote)\s*:\s*([^\]\r\n]{1,100})\]\]/gi;
 const spokenBlock = /<([\p{L}\p{N}_][\p{L}\p{M}\p{N}_ .·'’\-]{0,63}|\{\{\s*user\s*\}\})\s*>([\s\S]*?)\\?<\/\1\s*>/giu;
-const controls = /<(details|think|analysis|ta_time|bbs_start|bbs_end|bbi_image|ournotes)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
-const markupNames = new Set(['a', 'b', 'blockquote', 'body', 'code', 'div', 'em', 'h1', 'h2', 'h3', 'h4', 'i', 'li', 'main',
-    'ol', 'p', 'pre', 'q', 's', 'small', 'span', 'strong', 'sub', 'sup', 'table', 'td', 'th', 'tr', 'u', 'ul']);
+const controls = /<(think|analysis|ta_time|bbs_start|bbs_end|bbi_image|ournotes)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
+const markupNames = new Set(['a', 'b', 'blockquote', 'body', 'code', 'details', 'div', 'em', 'h1', 'h2', 'h3', 'h4', 'i', 'li', 'main',
+    'ol', 'p', 'pre', 'q', 's', 'small', 'span', 'strong', 'sub', 'summary', 'sup', 'table', 'td', 'th', 'tr', 'u', 'ul']);
 
 export function isViewerName(name, viewer = '') {
     const target = normalizeLabel(name);
