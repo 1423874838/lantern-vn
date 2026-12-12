@@ -69,9 +69,21 @@ export function reusableAsset(item, catalog) {
 }
 
 export function parseJson(input) {
-    let raw = input.trim().replace(/^\x60\x60\x60(?:json)?\s*/i, '').replace(/\s*\x60\x60\x60$/i, '');
-    try { return JSON.parse(raw); }
-    catch { throw new Error('副 API 返回的 JSON 无法解析。请检查模型及提示词格式。'); }
+    let raw = String(input ?? '').trim();
+    const thinkClose = /<\/(?:thinking|think)\s*>/gi;
+    let lastEnd = -1;
+    for (const match of raw.matchAll(thinkClose)) {
+        lastEnd = match.index + match[0].length;
+    }
+    if (lastEnd !== -1) raw = raw.slice(lastEnd).trim();
+    raw = raw.replace(/^\x60\x60\x60(?:json)?\s*/i, '').replace(/\s*\x60\x60\x60$/i, '').trim();
+    try { return JSON.parse(raw); } catch {}
+    const start = raw.indexOf('{');
+    const end = raw.lastIndexOf('}');
+    if (start !== -1 && end > start) {
+        try { return JSON.parse(raw.slice(start, end + 1)); } catch {}
+    }
+    throw new Error('副 API 返回的 JSON 无法解析。请检查模型及提示词格式。');
 }
 
 function bookFields(snapshot) {
