@@ -453,24 +453,6 @@ export function previousSpriteId(frames, item, room) {
     return previous || room.cast?.find(member => actorNamesMatch(member.actor, actor))?.id;
 }
 
-export function actorSpriteSeed(actor, room = {}, library = []) {
-    if (room?.actorSeeds && typeof room.actorSeeds === 'object') {
-        for (const [key, seed] of Object.entries(room.actorSeeds)) {
-            if (actorNamesMatch(key, actor) && Number.isInteger(seed) && seed >= 0 && seed <= 4294967295) {
-                return seed;
-            }
-        }
-    }
-    for (let i = library.length - 1; i >= 0; i--) {
-        const asset = library[i];
-        const seed = asset?.recipe?.seed;
-        if (asset?.kind === 'sprite' && actorNamesMatch(asset.actor, actor) && Number.isInteger(seed) && seed >= 0 && seed <= 4294967295) {
-            return seed;
-        }
-    }
-    return null;
-}
-
 export function effectiveCues(frames, cursor, ledger) {
     const marks = new Map();
     const effectMarks = new Map();

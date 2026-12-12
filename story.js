@@ -405,7 +405,7 @@ export function buildImageRequest(values, settings = {}) {
     if (![width, height].every(n => Number.isInteger(n) && n >= 64 && n <= 2048 && n % 64 === 0) || width * height > 3145728) {
         throw new Error('生图宽高须为 64 的倍数，单边不超过 2048 且总像素不超过 3,145,728。');
     }
-    const seed = values.seed === '' || values.seed == null ? crypto.getRandomValues(new Uint32Array(1))[0] : Number(values.seed);
+    const seed = kind === 'sprite' ? Number(values.seed ?? 0) : 0;
     if (!Number.isInteger(seed) || seed < 0 || seed > 4294967295) throw new Error('种子必须是 0 到 4294967295 的整数。');
     const useBgPrompt = kind === 'background';
     const params = useBgPrompt && settings.backgroundParams ? settings.backgroundParams : settings;

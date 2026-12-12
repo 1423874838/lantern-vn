@@ -1,6 +1,7 @@
 import { artworkFor, buildImageRequest, buildStory, filterStory, isViewerName, KINDS, MODELS, normalizeLabel, SIZE } from './story.js';
 import { createHost, demoAssets, demoChat, readImage } from './host.js';
-import { actorNamesMatch, actorSpriteSeed, bookAt, describeVisual, effectiveCues, makeBatchTags, makeTags, planReply, previousSpriteId, replySegments, reusableAsset, reuseCatalog, stageSprites, studioSprite, VISUAL_FIELDS, visualState } from './director.js';
+import { actorNamesMatch, bookAt, describeVisual, effectiveCues, makeBatchTags, makeTags, planReply, previousSpriteId, replySegments, reusableAsset, reuseCatalog, stageSprites, studioSprite, VISUAL_FIELDS, visualState } from './director.js';
+import { imageSeed, recordImageSeed } from './image-seed.js';
 import { modelForKind } from './preferences.js';
 import { isV5 } from './providers.js';
 import { showSettings } from './settings-ui.js';
@@ -124,7 +125,7 @@ const markup = `
                 <details class="lv-advanced"><summary>NovelAI 参数</summary>
                     <label class="lv-field">模型<select name="model"></select></label>
                     <label class="lv-field">负向提示词<textarea name="negative" rows="2" maxlength="1000"></textarea></label>
-                    <label class="lv-field">种子<input name="seed" type="number" min="0" max="4294967295" step="1" placeholder="留空随机"></label>
+                    <p class="lv-help">种子默认为 0（随机）。仅同一角色空间状态相同、状态与衣着不同的立绘复用种子。</p>
                 </details>
                 <div class="lv-actions">
                     <button type="submit" class="lv-primary" data-ui="generate">用 NovelAI 生成</button>
@@ -471,14 +472,13 @@ class Theater {
             signal.throwIfAborted();
             return context;
         };
-        const commit = async (job, seeds = null) => {
+        const commit = async job => {
             if (this.discardedJobs.has(jobKey)) throw new DOMException('Aborted', 'AbortError');
             signal.throwIfAborted();
             if (this.session()?.key !== session.key) throw new Error('聊天已切换，已结束本次编排。');
             const saved = await this.mutateRoom(room => {
                 room.direction ||= {};
                 room.direction[jobKey] = structuredClone(job);
-                if (seeds?.size) room.actorSeeds = { ...room.actorSeeds, ...Object.fromEntries(seeds) };
             });
             if (!saved) throw new Error('编排进度未写入。可以重新打开当前回复重试。');
         };
@@ -570,16 +570,8 @@ class Theater {
                         if (signal.aborted) throw err;
                         throw new Error(`批量 Tag 生成失败。编排已保留，本次未出图。${err.message}`);
                     }
-                    const seeds = new Map();
-                    for (const { item, prior } of requests) {
-                        const actor = item.kind === 'sprite' ? item.visual.actor : '';
-                        const key = normalizeLabel(actor);
-                        const locked = key ? seeds.get(key) ?? actorSpriteSeed(actor, room, library) ?? prior?.recipe.seed : null;
-                        const seed = locked ?? crypto.getRandomValues(new Uint32Array(1))[0];
-                        if (key) seeds.set(key, seed);
-                        job.tags[item.id] = { ...tags.get(item.id), seed };
-                    }
-                    await commit(job, seeds);
+                    for (const { item } of requests) job.tags[item.id] = tags.get(item.id);
+                    await commit(job);
                 }
 
                 // 阶段 3：NAI 出图中（仅调用 NovelAI 接口，绝不再调用副 API）
@@ -594,14 +586,19 @@ class Theater {
                     const tags = job.tags[item.id];
                     if (!tags?.positive) throw new Error(`第 ${doneImages + 1}/${totalNeeded} 张缺少生图 Tag，请重试。`);
                     const label = (item.visual.moment || item.visual.location || [item.visual.actor, item.visual.expression || item.visual.action || item.visual.outfit].join(' · ')).slice(0, 64);
-                    const recipe = { kind, label, actor: item.visual.actor || '', prompt: tags.positive, negative: tags.negative, seed: tags.seed, model, ...(item.visual.nsfwActive ? { nsfwActive: true } : {}) };
+                    // Resolve immediately before drawing, after any earlier pose in this batch has been saved.
+                    const seed = imageSeed(kind, item.visual, this.host.library());
+                    const recipe = { kind, label, actor: item.visual.actor || '', prompt: tags.positive, negative: tags.negative, seed, model, ...(item.visual.nsfwActive ? { nsfwActive: true } : {}) };
                     this.setProgress(`NAI 出图中 (${doneImages}/${totalNeeded})`);
                     try {
                         const payload = buildImageRequest(recipe, settings.novel);
                         const image = await this.host.generate(payload, signal);
                         signal.throwIfAborted();
+                        await recordImageSeed(recipe, image);
+                        signal.throwIfAborted();
                         const url = await this.host.saveImage(image, signal);
                         signal.throwIfAborted();
+                        tags.seed = seed;
                         this.host.addAsset({ id: item.assetId, kind, label, actor: recipe.actor, url, recipe,
                             visual: describeVisual(kind, item.visual) });
                     } catch (err) {
@@ -1449,7 +1446,8 @@ class Theater {
                     const tag = job?.tags?.[item.id];
                     if (tag) {
                         const details = element('details', 'lv-dir-tags');
-                        details.append(element('summary', '', `查看生图提示词${tag.seed != null ? `（Seed ${tag.seed}）` : ''}`));
+                        const seed = linked?.recipe?.actualSeed ?? linked?.recipe?.seed ?? tag.seed;
+                        details.append(element('summary', '', `查看生图提示词${seed != null ? `（Seed ${seed || '0 · 随机'}）` : ''}`));
                         details.append(
                             element('pre', '', `Positive:
 ${tag.positive || ''}`),
@@ -1701,7 +1699,7 @@ ${tag.negative || ''}`),
     reuse(asset) {
         const form = this.ui.studioForm.elements;
         const values = asset.recipe;
-        for (const name of ['kind', 'actor', 'appearance', 'prompt', 'negative', 'model', 'seed']) {
+        for (const name of ['kind', 'actor', 'appearance', 'prompt', 'negative', 'model']) {
             if (values[name] != null) form[name].value = values[name];
         }
         this.setStudioModel(values.model);
@@ -1771,6 +1769,10 @@ ${tag.negative || ''}`),
             this.announce('当前玩家采用第一人称视角，无需生成玩家立绘。');
             return;
         }
+        const spriteState = values.kind === 'sprite' && this.frame()
+            ? studioSprite(this.frame(), values.actor, {}, null, this.session()?.viewer || '', [])?.visual
+            : null;
+        values.seed = imageSeed(values.kind, spriteState, this.host.library());
         let payload;
         try { payload = buildImageRequest(values, this.settings.novel); }
         catch (error) { this.announce(error.message); return; }
@@ -1782,6 +1784,9 @@ ${tag.negative || ''}`),
             const dataUrl = await this.host.generate(payload, controller.signal);
             controller.signal.throwIfAborted();
             const recipe = { ...values, seed: payload.seed };
+            if (spriteState?.stateKey) recipe.spriteState = { actor: spriteState.actor, stateKey: spriteState.stateKey };
+            await recordImageSeed(recipe, dataUrl);
+            controller.signal.throwIfAborted();
             this.pending = { dataUrl, recipe, values, transparent: payload.transparent };
             this.announce('已生成，请预览后保存。');
         } catch (error) {
@@ -1817,7 +1822,7 @@ ${tag.negative || ''}`),
         }
         if (this.ui.resultImage.getAttribute('src') !== pending.dataUrl) this.ui.resultImage.src = pending.dataUrl;
         const extra = pending.transparent ? ' · V5 透明底请求' : '';
-        this.ui.resultInfo.textContent = pending.recipe ? `种子 ${pending.recipe.seed}${extra}` : pending.values.label;
+        this.ui.resultInfo.textContent = pending.recipe ? `种子 ${pending.recipe.actualSeed || pending.recipe.seed || '0 · 随机'}${extra}` : pending.values.label;
         this.ui.save.disabled = this.saving || this.demo;
     }
 
@@ -1856,11 +1861,7 @@ ${tag.negative || ''}`),
                 const job = room.direction?.[jobKey];
                 if (!job) return;
                 job.tags ||= {};
-                const oldSeed = job.tags[item.id]?.seed;
-                const lockedSeed = kind === 'sprite'
-                    ? (actorSpriteSeed(item.visual?.actor, room, this.host.library()) ?? oldSeed ?? crypto.getRandomValues(new Uint32Array(1))[0])
-                    : (oldSeed ?? crypto.getRandomValues(new Uint32Array(1))[0]);
-                job.tags[item.id] = { ...tags, seed: lockedSeed };
+                job.tags[item.id] = tags;
                 linkedAssetId = job.done?.[item.id] || null;
             });
             if (linkedAssetId) {
@@ -1955,9 +1956,7 @@ ${tag.negative || ''}`),
         }
         const kind = asset.kind;
         const model = modelForKind(this.settings.novel, kind);
-        const seed = kind === 'sprite'
-            ? (actorSpriteSeed(asset.actor, this.session()?.room ?? {}, this.host.library()) ?? asset.recipe.seed)
-            : '';
+        const seed = imageSeed(kind, asset.visual ?? asset.recipe.spriteState, this.host.library(), asset.id);
         const values = {
             kind,
             label: asset.label,
@@ -1984,6 +1983,8 @@ ${tag.negative || ''}`),
             const url = await this.host.saveImage(dataUrl, controller.signal);
             controller.signal.throwIfAborted();
             const recipe = { ...asset.recipe, ...values, model, seed: payload.seed };
+            await recordImageSeed(recipe, dataUrl);
+            controller.signal.throwIfAborted();
             if (!this.host.updateAsset(asset.id, { url, recipe })) throw new Error('原素材已移除，未替换其他图片。');
             this.announce(`已重绘并更新「${asset.label}」（${MODELS[model] || model}）。`);
         } catch (error) {
