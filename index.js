@@ -9,16 +9,46 @@ import { AmbientCanvas, EMOTE_GLYPHS, emoteCountForIntensity, inferBeatEffects, 
 const markup = `
 <div class="lv-app">
     <header class="lv-top">
-        <div class="lv-brand"><span class="lv-logo" aria-hidden="true">✦</span><div><strong>灯影剧场</strong><span class="lv-english">LANTERN VN</span></div></div>
-        <div class="lv-heading"><strong data-ui="title"></strong><span data-ui="source"></span></div>
+        <div class="lv-brand">
+            <svg class="lv-logo" viewBox="0 0 36 48" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M18 1v5m-6 0h12l8 8v13l-8 8H12l-8-8V14zM12 6 9 15v11l3 9m12-29 3 9v11l-3 9M14 38h8m-4 0v8"/>
+                <path d="M18 11c.8 6 1.8 8.1 6 9.5-4.2 1.4-5.2 3.5-6 9.5-.8-6-1.8-8.1-6-9.5 4.2-1.4 5.2-3.5 6-9.5Z" fill="currentColor" stroke="none"/>
+            </svg>
+            <div><strong>灯影剧场</strong><span class="lv-english">LANTERN VN</span></div>
+        </div>
+        <div class="lv-heading">
+            <strong data-ui="title"></strong>
+            <div class="lv-caption"><span data-ui="source"></span><span class="lv-scene" data-ui="scene"></span></div>
+        </div>
         <nav class="lv-tools" aria-label="剧场工具">
-            <button type="button" data-action="hideUi" title="隐藏界面纯享画面（H）">隐藏</button>
-            <button type="button" data-action="history">回看</button>
-            <button type="button" data-action="direction" title="查看正则处理后的文本与当前编排结果"><span class="lv-tool-suffix">当前</span>编排</button>
-            <button type="button" data-action="library">素材<span class="lv-tool-suffix">库</span></button>
-            <button type="button" class="lv-studio-button" data-action="studio"><span aria-hidden="true">✦</span> 生图</button>
-            <button type="button" data-action="settings" aria-label="设置"><span class="lv-settings-word">设置</span><span class="lv-settings-icon" aria-hidden="true">⚙</span></button>
-            <button type="button" class="lv-close" data-action="exit" aria-label="返回酒馆" title="返回酒馆（Esc）">×</button>
+            <button type="button" data-action="hideUi" title="隐藏界面纯享画面（H）">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3l18 18M9.5 5.3A10 10 0 0 1 12 5c6.5 0 10 7 10 7a19 19 0 0 1-3 4M6 6.7C3.4 8.5 2 12 2 12s3.5 7 10 7q3.2 0 5.2-1.8M10 10a3 3 0 0 0 4 4"/></svg>
+                隐藏
+            </button>
+            <button type="button" data-action="history" title="剧情回看">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4v5h5M3.5 9a9 9 0 1 1 .4 7M12 7v5l3 2"/></svg>
+                回看
+            </button>
+            <button type="button" data-action="direction" aria-label="当前编排" title="查看正则处理后的文本与当前编排结果">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10h18v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM3 10l-1-5 18-3 1 5zM7 4l3 4.8m3-5.5L16 8"/></svg>
+                <span><span class="lv-tool-suffix">当前</span>编排</span>
+            </button>
+            <button type="button" data-action="library" aria-label="素材库" title="素材库">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><circle cx="8.5" cy="9" r="1.5"/><path d="m3 17 4-4 4 4 6-7 4 5"/></svg>
+                <span>素材<span class="lv-tool-suffix">库</span></span>
+            </button>
+            <button type="button" class="lv-studio-button" data-action="studio" title="NovelAI 生图">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4q.9 8 8 9-7.1 1-8 9-.9-8-8-9 7.1-1 8-9ZM19 2v6m-3-3h6"/></svg>
+                生图
+            </button>
+            <button type="button" data-action="settings" aria-label="设置" title="设置">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 2h4l.8 2.6 2 .9 2.6-.8 2 3.5-1.9 2v3.6l1.9 2-2 3.5-2.6-.8-2 .9L14 22h-4l-.8-2.6-2-.9-2.6.8-2-3.5 1.9-2v-3.6l-1.9-2 2-3.5 2.6.8 2-.9Z"/><circle cx="12" cy="12" r="3.5"/></svg>
+                设置
+            </button>
+            <button type="button" class="lv-close" data-action="exit" aria-label="返回酒馆" title="返回酒馆（Esc）">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 5 14 14M19 5 5 19"/></svg>
+                <span class="lv-exit-label">返回</span>
+            </button>
         </nav>
     </header>
     <main class="lv-stage" data-ui="stage" aria-label="演出舞台">
@@ -31,7 +61,6 @@ const markup = `
         <canvas class="lv-particles" data-ui="particles" aria-hidden="true" hidden></canvas>
         <div class="lv-vignette"></div>
         <div class="lv-fx-overlay" data-ui="fxOverlay" aria-hidden="true"></div>
-        <div class="lv-scene"><span class="lv-live-dot"></span><span data-ui="scene"></span></div>
         <div class="lv-progress-pill" data-ui="progress" aria-live="polite" hidden><span class="lv-progress-dot" aria-hidden="true"></span><span data-ui="progressText"></span></div>
         <button type="button" data-action="hideCg" class="lv-hide-cg" hidden>隐藏 CG</button>
         <div class="lv-choices" data-ui="choices" role="group" aria-label="剧情选项" hidden></div>
@@ -39,28 +68,32 @@ const markup = `
             <section class="lv-dialogue" data-ui="dialogue" aria-label="当前台词">
                 <span class="lv-speaker" data-ui="speaker"></span>
                 <div class="lv-line" data-ui="line" aria-live="polite"></div>
-                <span class="lv-arrow" data-ui="arrow" aria-hidden="true">⌄</span>
+                <span class="lv-arrow" data-ui="arrow" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m5 6 7 6 7-6m-14 6 7 6 7-6"/></svg></span>
             </section>
         </div>
     </main>
     <footer class="lv-footer">
         <nav class="lv-playback" aria-label="播放控制">
-            <button type="button" data-action="prev" title="上一句（←）" aria-label="上一句">‹</button>
+            <button type="button" data-action="prev" title="上一句（←）" aria-label="上一句"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg></button>
             <span class="lv-counter" data-ui="counter"></span>
-            <button type="button" data-action="next" title="下一句（→）" aria-label="下一句">›</button>
-            <button type="button" data-action="auto" aria-pressed="false" title="自动播放（A）">自动</button>
-            <button type="button" data-action="skip" aria-pressed="false" title="快进（按住 Ctrl）">快进</button>
+            <button type="button" data-action="next" title="下一句（→）" aria-label="下一句"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></button>
+            <button type="button" data-action="auto" aria-pressed="false" title="自动播放（A）">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4 19 12 6 20Z"/></svg>自动
+            </button>
+            <button type="button" data-action="skip" aria-pressed="false" title="快进（按住 Ctrl）">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 5 9 7-9 7zM12 5l9 7-9 7z"/></svg>快进
+            </button>
         </nav>
         <form class="lv-composer" data-ui="composer">
             <input data-ui="input" aria-label="发言" placeholder="输入你的下一句话…" maxlength="10000" autocomplete="off">
-            <button type="submit" class="lv-primary">发送 <span aria-hidden="true">↗</span></button>
+            <button type="submit" class="lv-primary">发送<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21 3-7 18-4-8-8-4zM10 13 21 3"/></svg></button>
         </form>
         <button type="button" class="lv-mode" data-action="demo">演示</button>
     </footer>
     <div class="lv-status" data-ui="status" aria-live="polite" hidden></div>
     <div class="lv-scrim" data-action="drawerClose" data-ui="scrim" hidden></div>
     <section class="lv-drawer" data-ui="drawer" aria-label="剧场面板" hidden>
-        <div class="lv-drawer-head"><h2 data-ui="drawerTitle"></h2><button type="button" class="lv-close" data-action="drawerClose" aria-label="关闭面板">×</button></div>
+        <div class="lv-drawer-head"><h2 data-ui="drawerTitle"></h2><button type="button" class="lv-close" data-action="drawerClose" aria-label="关闭面板"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 5 14 14M19 5 5 19"/></svg></button></div>
         <div class="lv-drawer-body" data-ui="historyPane" hidden></div>
         <div class="lv-drawer-body" data-ui="directionPane" hidden></div>
         <div class="lv-drawer-body" data-ui="settingsPane" hidden></div>
