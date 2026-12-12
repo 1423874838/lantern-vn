@@ -201,13 +201,65 @@
 }
 .lv-fx-overlay { pointer-events: none; z-index: 4; opacity: 0; }
 .lv-fx-overlay.lv-fx-flash { background: #fffaf0; animation: lv-flash 520ms ease-out; }
-.lv-fx-overlay.lv-fx-rapid-flash { background: #ffffff; animation: lv-rapid-flash 640ms ease-out; }
+.lv-fx-overlay.lv-fx-rapid-flash { background: #ffffff; animation: lv-rapid-flash 1350ms ease-out; }
 .lv-fx-overlay.lv-fx-red-flash { background: radial-gradient(circle, #c81e3266 0%, #9b1024cc 100%); animation: lv-flash 560ms ease-out; }
 .lv-fx-overlay.lv-fx-fade { background: #0c0910; animation: lv-curtain 740ms ease-in-out; }
 
-.lv-stage.lv-fx-shake { animation: lv-shake 420ms ease-in-out; }
-.lv-stage.lv-fx-heavy-shake { animation: lv-heavy-shake 560ms ease-in-out; }
-.lv-stage.lv-fx-heartbeat { animation: lv-heartbeat 650ms ease-in-out; }
+/* Camera movement stays behind the dialogue and the controls. */
+.lv-camera, .lv-eyes { position: absolute; inset: 0; pointer-events: none; }
+.lv-camera { isolation: isolate; overflow: hidden; }
+.lv-camera[data-drift="true"] .lv-cg:not(.lv-cg-prev) {
+    animation: lv-cg-drift 11s ease-in-out infinite;
+}
+.lv-camera[data-drift="true"] .lv-cg.lv-cg-enter {
+    animation: lv-cg-reveal 560ms ease-out both, lv-cg-drift 11s ease-in-out infinite;
+}
+@keyframes lv-cg-drift {
+    0%, 100% { translate: -.45% .25%; scale: 1.034; }
+    33% { translate: .52% -.56%; scale: 1.044; }
+    63% { translate: .7% .34%; scale: 1.038; }
+    84% { translate: -.2% -.1%; scale: 1.031; }
+}
+.lv-camera[data-rhythm="1"] { --lv-impact: .42%; animation: lv-pulse 1300ms ease-in-out infinite; }
+.lv-camera[data-rhythm="2"] { --lv-impact: .9%; animation: lv-pulse 810ms ease-in-out infinite; }
+.lv-camera[data-rhythm="3"] { --lv-impact: 1.5%; animation: lv-pulse 470ms ease-in-out infinite; }
+@keyframes lv-pulse {
+    0%, 100% { transform: scale(1.032) translateY(0); }
+    27% { transform: scale(1.044) translate(.18%, var(--lv-impact)); }
+    48% { transform: scale(1.037) translate(-.12%, calc(var(--lv-impact) * -.48)); }
+    72% { transform: scale(1.035) translateY(calc(var(--lv-impact) * .16)); }
+}
+.lv-eyes { z-index: 3; overflow: hidden; }
+.lv-eyes::before, .lv-eyes::after {
+    content: ""; position: absolute; width: 130%; height: 54%; left: -15%;
+    background: #000; box-shadow: 0 0 14px 6px #000; transform: scaleY(0);
+}
+.lv-eyes::before { top: -1%; transform-origin: center top; border-radius: 0 0 45% 45% / 0 0 9% 9%; }
+.lv-eyes::after { bottom: -1%; transform-origin: center bottom; border-radius: 45% 45% 0 0 / 9% 9% 0 0; }
+.lv-eyes[data-closed="true"]::before, .lv-eyes[data-closed="true"]::after { transform: scaleY(1.12); }
+.lv-eyes[data-blink="sleep"]::before, .lv-eyes[data-blink="sleep"]::after { animation: lv-blink 1.95s ease-in-out both; }
+.lv-eyes[data-blink="wake"]::before, .lv-eyes[data-blink="wake"]::after { animation: lv-blink 1.72s ease-in-out both reverse; }
+@keyframes lv-blink {
+    0%, 24% { transform: scaleY(0); }
+    13%, 46%, 95%, 100% { transform: scaleY(1.12); }
+    65% { transform: scaleY(.22); }
+}
+.lv-camera.lv-fx-focus { animation: lv-focus 650ms ease; }
+@keyframes lv-focus { 40% { filter: blur(8px) brightness(1.21); scale: 1.028; } }
+.lv-fx-overlay.lv-fx-glow {
+    background: radial-gradient(ellipse at 30% 15%, #fffbe9, #fac97b80 40%, transparent 80%);
+    animation: lv-warmth 1.44s ease-out;
+}
+@keyframes lv-warmth { 22% { opacity: .66; } }
+.lv-fx-overlay.lv-fx-peak { background: #fff; animation: lv-white-pulses 1.48s ease-out; }
+@keyframes lv-white-pulses {
+    0%, 100% { opacity: 0; }
+    6%, 34%, 63% { opacity: .87; }
+    22%, 49% { opacity: .26; }
+}
+.lv-camera.lv-fx-shake { animation: lv-shake 420ms ease-in-out; }
+.lv-camera.lv-fx-heavy-shake { animation: lv-heavy-shake 560ms ease-in-out; }
+.lv-camera.lv-fx-heartbeat { animation: lv-heartbeat 650ms ease-in-out; }
 
 /* Cast & sprite slots with motions and emotes */
 .lv-cast { position: absolute; inset: 0; z-index: 2; pointer-events: none; transition: opacity 380ms ease; }
@@ -220,24 +272,26 @@
     transform: translateX(-50%) translateY(2.5%) scale(.88);
     transform-origin: center 87%;
     filter: brightness(.66) saturate(.86) drop-shadow(0 10px 25px #110d1966);
-    transition: transform 310ms ease, filter 310ms ease, left 340ms cubic-bezier(.22, .61, .36, 1);
+    transition: transform 310ms ease, filter 310ms ease, width 340ms ease, left 340ms cubic-bezier(.22, .61, .36, 1);
     z-index: 0;
 }
-.lv-sprite-slot[data-speaking="true"] {
+.lv-sprite-slot:not([data-visible="false"]) {
     transform: translateX(-50%) translateY(0) scale(1);
     filter: brightness(1) saturate(1) drop-shadow(0 12px 28px #110d1988);
     z-index: 1;
 }
 .lv-sprite-slot[data-leaving="true"] {
-    animation: lv-sprite-exit 380ms ease forwards;
+    animation: lv-sprite-exit 450ms ease forwards;
     pointer-events: none;
 }
 .lv-sprite-slot.lv-sprite-enter {
     animation: lv-sprite-enter-stage 420ms cubic-bezier(.22, .61, .36, 1) both;
 }
-.lv-sprite-slot.lv-sprite-enter-delayed {
-    animation: lv-sprite-enter-stage 420ms cubic-bezier(.22, .61, .36, 1) 140ms both;
+.lv-sprite-slot[data-companion="true"] .lv-portrait {
+    width: 52%; height: 52%; top: 20%; margin-inline: auto;
 }
+.lv-camera[data-peak="true"] .lv-portrait { animation: none !important; }
+.lv-portrait { position: relative; width: 100%; height: 100%; transform-origin: 50% 90%; }
 .lv-cast[data-count="2"] .lv-sprite-slot,
 .lv-cast[data-count="3"] .lv-sprite-slot { width: min(52vw, 730px); }
 .lv-sprite {
@@ -247,28 +301,28 @@
     object-fit: contain;
     object-position: bottom;
 }
-.lv-sprite-slot[data-breathe="true"] .lv-sprite {
+.lv-sprite-slot[data-breathe="true"] .lv-portrait {
     animation: lv-breathe 4.6s ease-in-out infinite;
     transform-origin: center bottom;
 }
-.lv-sprite.lv-sprite-fade { animation: lv-sprite-in 340ms ease both; }
+.lv-sprite.lv-sprite-fade { animation: lv-sprite-in 440ms ease both; }
 .lv-sprite.lv-sprite-ghost {
     position: absolute;
     inset: 0;
     pointer-events: none;
-    animation: lv-sprite-out 340ms ease forwards;
+    animation: lv-sprite-out 440ms ease forwards;
 }
 
 /* Sprite one-shot motions */
-.lv-sprite-slot[data-motion="jump"] .lv-sprite { animation: lv-motion-jump 440ms cubic-bezier(.25, .8, .35, 1); }
-.lv-sprite-slot[data-motion="bounce"] .lv-sprite { animation: lv-motion-bounce 580ms ease-in-out; }
-.lv-sprite-slot[data-motion="shake"] .lv-sprite { animation: lv-motion-shake 420ms ease-in-out; }
-.lv-sprite-slot[data-motion="shiver"] .lv-sprite { animation: lv-motion-shiver 520ms linear; }
-.lv-sprite-slot[data-motion="nod"] .lv-sprite { animation: lv-motion-nod 440ms ease-in-out; }
-.lv-sprite-slot[data-motion="lean"] .lv-sprite { animation: lv-motion-lean 540ms ease-out; }
-.lv-sprite-slot[data-motion="slump"] .lv-sprite { animation: lv-motion-slump 560ms ease-in-out; }
-.lv-sprite-slot[data-motion="enter-left"] .lv-sprite { animation: lv-motion-enter-left 480ms cubic-bezier(.22, .61, .36, 1); }
-.lv-sprite-slot[data-motion="enter-right"] .lv-sprite { animation: lv-motion-enter-right 480ms cubic-bezier(.22, .61, .36, 1); }
+.lv-sprite-slot[data-motion="jump"] .lv-portrait { animation: lv-motion-jump 440ms cubic-bezier(.25, .8, .35, 1); }
+.lv-sprite-slot[data-motion="bounce"] .lv-portrait { animation: lv-motion-bounce 580ms ease-in-out; }
+.lv-sprite-slot[data-motion="shake"] .lv-portrait { animation: lv-motion-shake 420ms ease-in-out; }
+.lv-sprite-slot[data-motion="shiver"] .lv-portrait { animation: lv-motion-shiver 520ms linear; }
+.lv-sprite-slot[data-motion="nod"] .lv-portrait { animation: lv-motion-nod 440ms ease-in-out; }
+.lv-sprite-slot[data-motion="lean"] .lv-portrait { animation: lv-motion-lean 540ms ease-out; }
+.lv-sprite-slot[data-motion="slump"] .lv-portrait { animation: lv-motion-slump 560ms ease-in-out; }
+.lv-sprite-slot[data-motion="enter-left"] .lv-portrait { animation: lv-motion-enter-left 480ms cubic-bezier(.22, .61, .36, 1); }
+.lv-sprite-slot[data-motion="enter-right"] .lv-portrait { animation: lv-motion-enter-right 480ms cubic-bezier(.22, .61, .36, 1); }
 
 /* Galgame emote bubble */
 .lv-emote-burst {
@@ -517,6 +571,11 @@
     height: 2px;
     background: currentColor;
 }
+.lv-api-routes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; padding: 14px; background: var(--lv-tint); border-radius: 14px; }
+.lv-api-model { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 10px; margin-bottom: 17px; }
+.lv-api-model button { min-height: 42px; color: var(--lv-gold); background: var(--lv-tint); }
+.lv-api-routes .lv-field, .lv-api-model .lv-field { margin: 0; }
+.lv-playback [data-action="wand"] { padding: 5px; width: 31px; color: var(--lv-gold); }
 .lv-studio-form, .lv-settings-form { margin: 0; }
 .lv-account {
     display: flex;
@@ -669,7 +728,8 @@
 .lv-status {
     z-index: 6;
     position: absolute;
-    bottom: calc(var(--lv-bottom-size) + 8px);
+    top: calc(var(--lv-top-size) + 48px);
+    bottom: auto;
     left: 50%;
     transform: translateX(-50%);
     width: max-content;
@@ -694,8 +754,8 @@
     to { opacity: 1; transform: scale(1); }
 }
 @keyframes lv-sprite-in {
-    from { opacity: 0; transform: translateY(10px); }
-    to { opacity: 1; transform: translateY(0); }
+    from { opacity: 0; }
+    to { opacity: 1; }
 }
 @keyframes lv-breathe {
     0%, 100% { transform: translateY(0) scale(1); }
@@ -792,12 +852,10 @@
     to { opacity: 1; transform: translateX(0); }
 }
 @keyframes lv-sprite-exit {
-    from { opacity: 1; transform: translateX(-50%) translateY(0) scale(.94); filter: brightness(.85); }
-    to { opacity: 0; transform: translateX(-50%) translateY(4%) scale(.76); filter: brightness(.35); }
+    to { opacity: 0; transform: translateX(-50%) translateY(2.5%) scale(.88); filter: brightness(.66) saturate(.86) drop-shadow(0 10px 25px #110d1966); }
 }
 @keyframes lv-sprite-enter-stage {
-    from { opacity: 0; transform: translateX(-50%) translateY(4%) scale(.78); filter: brightness(.4); }
-    to { opacity: 1; }
+    from { opacity: 0; transform: translateX(-50%) translateY(2.5%) scale(.88); filter: brightness(.66) saturate(.86) drop-shadow(0 10px 25px #110d1966); }
 }
 @keyframes lv-emote-glyph-pop {
     0% { opacity: 0; transform: translate(calc(-50% + var(--lv-ex, 0px)), calc(-50% + var(--lv-ey, 0px) + 12px)) rotate(var(--lv-erot, 0deg)) scale(.45); }
@@ -1207,6 +1265,18 @@
     .lv-root .lv-tools .lv-close svg { display: block; }
     .lv-root .lv-composer input { font-size: 14px; padding-inline: 6px; }
     .lv-composer .lv-primary svg { display: none; }
+}
+@media (max-width: 700px) {
+    .lv-sprite-slot[data-companion="true"] .lv-portrait { top: 13%; }
+    .lv-cast[data-count="2"] .lv-sprite-slot:not([data-companion="true"]) { bottom: 1%; }
+}
+@media (max-width: 405px) {
+    .lv-api-routes { grid-template-columns: minmax(0, 1fr); }
+    .lv-footer .lv-playback { min-width: 0; }
+    .lv-playback .lv-counter { min-width: 0; font-size: 11px; }
+    .lv-footer .lv-playback button { padding-inline: 3px; }
+    .lv-playback [data-action="wand"] { width: 26px; }
+    .lv-footer .lv-mode, .lv-footer .lv-redraw { padding-inline: 4px; }
 }
 @media (prefers-reduced-motion: reduce) {
     .lv-root *, .lv-root *::before, .lv-root *::after { transition: none !important; animation: none !important; }

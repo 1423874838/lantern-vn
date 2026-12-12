@@ -1,22 +1,48 @@
 import { DEMO_ACTOR, KINDS } from './story.js';
 import { normalizePreferences, readKey } from './preferences.js';
-import { generateNovelDirect, isV5, novelBalance, sideCompletion } from './providers.js';
+import { generateNovelDirect, isV5, novelBalance, sideCompletion, sideModels } from './providers.js';
 
 const STORE = 'lantern-vn';
 const PROMPT_KEY = 'lantern-vn-performance';
 export const assetFile = name => new URL(`./assets/${name}`, import.meta.url).href;
 
+const shop = (mes, cast = { 林汐: true }, cat = 'open') => ({ name: DEMO_ACTOR, mes, cast, cat });
+const both = { 林汐: true, 墨点: true };
 export const demoChat = Object.freeze([
-    { name: DEMO_ACTOR, mes: '[[weather:rain]]（雨水在玻璃上蜿蜒而下，书店的灯一盏盏亮了起来。）' },
-    { name: DEMO_ACTOR, mes: '[[motion:nod]][[emote:sparkle]]<林汐>「你终于来了。我还以为今天等不到你了。」</林汐>' },
-    { name: DEMO_ACTOR, mes: '[[fx:flash]]（她从旧书里抽出一封没有署名的信，指尖停在火漆上。）' },
-    { name: DEMO_ACTOR, mes: '[[motion:lean]][[emote:ellipsis]]<林汐>「这封信在我这里放了七年。今晚，要和我一起打开它吗？」</林汐>'
-        + '<ta_choices><ta_plot>一起拆开这封信。</ta_plot><ta_bond>先听听你这七年的故事。</ta_bond>'
-        + '<ta_fun>猜猜信里写了什么。</ta_fun><ta_explore>看看火漆上的图案。</ta_explore></ta_choices>' },
+    shop('[[weather:rain]]雨把招牌上的「夜航书店」晕成了四团金光。\n门还没推开，门后就有人替我说了声「欢迎光临」。'),
+    shop('[[motion:nod]][[emote:sparkle]]<林汐>「你终于来了。今晚的最后一封信，是寄给你的。」</林汐>'),
+    shop('[[emote:墨点/question]]一只系着红领结的黑猫跳上柜台，爪子按住了信封。', both),
+    shop('[[motion:墨点/bounce]]<林汐>「这是墨点，我们的邮差。它只肯把信交给睡着的人。」</林汐>', both),
+    shop('林汐绕到我背后，把一条暖和的毯子搭在我肩上。', { 林汐: false, 墨点: true }),
+    shop('门铃响了一声。她出门去收雨棚，墨点也眯上了眼。', { 墨点: true }, 'nap'),
+    shop('[[fx:sleep]]我闭上眼，听着雨落在帆布上的声音。', { 墨点: true }, 'nap'),
+    shop('<ta_inner>奇怪，雨声怎么变成了火车的车轮声？</ta_inner>', { 墨点: true }, 'nap'),
+    shop('[[fx:wake]][[weather:fireflies]]我睁开眼。窗外的街灯正在向后飞。', { 墨点: true }),
+    shop('[[rhythm:1]]身后响起林汐压低的声音。\n<林汐>「坐稳了。我们要去七年前的今天。」</林汐>', { 林汐: false, 墨点: true }),
+    shop('[[rhythm:2]][[motion:林汐/lean]]林汐走回灯下，指了指猫爪下的信。', both),
+    shop('[[rhythm:3]]车轮越来越快，书架上的书一本接一本地翻开。', both),
+    shop('[[fx:peak]]列车冲出隧道。窗外的星光一层层漫进车厢。', both),
+    shop('[[weather:dust]][[fx:glow]][[cg:月下的信]]信封上那枚月亮形的火漆，分明是我小时候刻的。\n<ta_inner>寄信人那一栏，写着我自己的名字。</ta_inner>', both),
+    shop('[[cg:月下的信]][[fx:heartbeat]]<林汐>「有些信要绕很远的路，才能送到自己手上。」</林汐>', both),
+    shop('[[fx:focus]]铃铛轻轻一响。墨点衔着一张旧车票，钻进书架后面。', { 林汐: true, 墨点: false }),
+    shop('[[emote:heart]]<林汐>「下一站就到了。要和我一起打开它吗？」</林汐>'
+        + '<ta_choices><ta_plot>一起拆开这封信。</ta_plot><ta_bond>问林汐这七年去了哪里。</ta_bond>'
+        + '<ta_fun>先问问墨点要收多少邮费。</ta_fun><ta_explore>看看那张旧车票的背面。</ta_explore></ta_choices>'),
 ]);
+
+export function demoReply(text) {
+    if (text.includes('邮费')) return shop('[[emote:墨点/music]]墨点探出头，用爪子在菜单上的小鱼干旁边按了两下。', both);
+    if (text.includes('车票')) return shop('[[fx:glow]]车票背面有一行小字。\n「凭此票可携一位朋友回家。猫咪免票。」', both);
+    if (text.includes('七年')) return shop('[[motion:lean]]<林汐>「我一直在这趟车上。每到一站，就去找找有没有你落下的东西。」</林汐>');
+    return shop('[[cg:月下的信]][[fx:glow]]信上只有一句话。\n「要是有一天忘了回家的路，就去找那家雨夜里开门的书店。」');
+}
+
 export const demoAssets = Object.freeze([
     { id: 'demo-sprite', kind: 'sprite', actor: DEMO_ACTOR, label: '静候', url: assetFile('bookseller.webp') },
+    { id: 'demo-cat', kind: 'sprite', actor: '墨点', label: '好奇', url: assetFile('ink.svg') },
+    { id: 'demo-nap', kind: 'sprite', actor: '墨点', label: '打盹', url: assetFile('ink.svg') + '#nap' },
     { id: 'demo-bg', kind: 'background', label: '雨夜书店', url: assetFile('bookshop.webp') },
+    { id: 'demo-cg', kind: 'cg', label: '月下的信', url: assetFile('letter.svg') },
 ]);
 
 export function safeHostImage(path) {
@@ -257,6 +283,7 @@ export function createHost(getContext) {
             context.extensionSettings[STORE] = { ...context.extensionSettings[STORE], preferences };
             context.saveSettingsDebounced();
         },
+        models(endpoint, key, signal) { return sideModels(getContext(), endpoint, key, signal); },
         complete(profile, system, data, signal, options) {
             return sideCompletion(getContext(), profile, system, data, signal, options);
         },

@@ -12,6 +12,7 @@ function node(tag, text) {
 
 export function showSettings(container, theater, selected = 'general') {
     theater.balanceRequest?.abort();
+    theater.modelLookup?.abort();
     theater.settingsTab = selected;
     const prefs = theater.settings;
     const tabs = node('nav');
@@ -328,40 +329,107 @@ export function showSettings(container, theater, selected = 'general') {
             saveKey('novelai', key.value.trim(), remember.checked);
         });
     } else if (selected === 'api') {
-        const active = prefs.profiles.find(profile => profile.id === prefs.activeProfile);
-        const selector = add('副 API 配置', 'select', active?.id ?? '', { options: { '': '新建配置', ...Object.fromEntries(prefs.profiles.map(p => [p.id, p.name])) } });
-        const existing = prefs.profiles.find(p => p.id === selector.value);
-        selector.onchange = () => {
-            theater.savePreferences({ ...prefs, activeProfile: selector.value });
-            showSettings(container, theater, selected);
-        };
-        const name = add('配置名', 'text', existing?.name, { maxLength: 60, required: true });
-        const endpoint = add('OpenAI 兼容地址', 'text', existing?.endpoint, { placeholder: 'https://example.com/v1', maxLength: 300, required: true });
-        const model = add('模型 ID', 'text', existing?.model, { maxLength: 160, required: true });
-        const key = add('API Key', 'password', existing ? readKey(existing.id) : '', { maxLength: 1000, autocomplete: 'off' });
-        const remember = add('在当前设备记住副 API Key', 'checkbox', existing && remembersKey(existing.id));
-        help('连接测试、编排和 Tag 生成均由酒馆后端转发。请填写后端能访问的 OpenAI 兼容地址。请求失败时不会从前端直连。密钥随请求交给酒馆后端，不写入酒馆设置。');
+        const profiles = prefs.profiles;
+        const options = Object.fromEntries(profiles.map(p => [p.id, p.name]));
+        const fallback = profiles.find(p => p.id === prefs.activeProfile)?.id || profiles[0]?.id || '';
+        function route(label, current, role) {
+            const field = add(label, 'select', current || fallback, { options });
+            field.dataset.role = role;
+            field.disabled = !profiles.length;
+            if (!field.value) field.value = fallback;
+            return field;
+        }
+        const plan = route('剧情编排使用的方案', prefs.directionProfile, 'direction');
+        const tags = route('生图 Tag 使用的方案', prefs.tagProfile, 'tags');
+        const routes = node('div');
+        routes.className = 'lv-api-routes';
+        routes.append(plan.parentElement, tags.parentElement);
+        form.append(routes);
+        help('两个任务可以共用方案。选择后点击「保存设置」生效。新增或编辑方案不会改变已选择的用途。');
+        const selector = add('编辑方案', 'select', fallback, { options: { ...options, '': '＋ 新建方案' } });
+        const name = add('方案名称', 'text', '', { maxLength: 60, required: true, placeholder: '如：剧情编排' });
+        const endpoint = add('Base URL（OpenAI 兼容）', 'text', '', { placeholder: 'https://example.com/v1', maxLength: 300, required: true });
+        const key = add('API Key', 'password', '', { maxLength: 1000, autocomplete: 'off' });
+        const remember = add('在当前设备记住副 API Key', 'checkbox', false);
+        const model = add('模型 ID', 'text', '', { maxLength: 256, required: true, placeholder: '手动填写或从列表选择' });
+        const lookup = action('获取模型', async () => {
+            if (!endpoint.reportValidity()) return;
+            if (!key.value.trim()) { theater.announce('请先填写 API Key。'); key.focus(); return; }
+            clearModels();
+            const controller = theater.modelLookup = new AbortController();
+            lookup.disabled = true;
+            lookup.textContent = '获取中…';
+            try {
+                const ids = await theater.host.models(endpoint.value.trim(), key.value.trim(), controller.signal);
+                if (controller.signal.aborted || !form.isConnected) return;
+                choices.replaceChildren(new Option('选择模型（' + ids.length + '）', ''), ...ids.map(id => new Option(id, id)));
+                if (ids.includes(model.value)) choices.value = model.value;
+                choices.parentElement.hidden = false;
+                choices.focus();
+            } catch (error) {
+                if (!controller.signal.aborted && form.isConnected) theater.announce(error.message);
+            } finally {
+                if (theater.modelLookup === controller) clearLookup();
+            }
+        });
+        const modelRow = node('div');
+        modelRow.className = 'lv-api-model';
+        modelRow.append(model.parentElement, lookup);
+        form.append(modelRow);
+        const choices = add('可用模型', 'select', '');
+        choices.onchange = () => { if (choices.value) model.value = choices.value; };
+        function clearLookup() {
+            theater.modelLookup = null;
+            lookup.disabled = false;
+            lookup.textContent = '获取模型';
+        }
+        function clearModels() {
+            theater.modelLookup?.abort();
+            clearLookup();
+            choices.replaceChildren();
+            choices.parentElement.hidden = true;
+        }
+        endpoint.oninput = key.oninput = clearModels;
+        help('获取模型、连接测试、编排和 Tag 都通过酒馆后端转发，密钥不写入酒馆设置。');
         action('测试连接', async () => {
-            if (!form.reportValidity()) return;
+            if (!endpoint.reportValidity() || !model.reportValidity()) return;
             try {
                 await theater.host.complete({ endpoint: endpoint.value.trim(), model: model.value.trim() }, 'Return only OK.', { test: true }, null, { key: key.value.trim(), maxTokens: 16 });
                 theater.announce('副 API 已返回响应。');
             } catch (error) { theater.announce(error.message); }
         });
-        action('移除此配置', () => {
-            if (!existing) return;
-            saveKey(existing.id, '', false);
-            theater.savePreferences({ ...prefs, activeProfile: '', profiles: prefs.profiles.filter(profile => profile.id !== existing.id) });
+        const remove = action('移除此方案', () => {
+            const id = selector.value;
+            if (!id) return;
+            const remaining = profiles.filter(p => p.id !== id);
+            const next = remaining[0]?.id || '';
+            saveKey(id, '', false);
+            theater.savePreferences({ ...prefs, activeProfile: next, profiles: remaining,
+                directionProfile: plan.value === id ? next : plan.value,
+                tagProfile: tags.value === id ? next : tags.value });
             showSettings(container, theater, selected);
-        }).disabled = !existing;
+        });
+        selector.onchange = () => {
+            clearModels();
+            const item = profiles.find(p => p.id === selector.value);
+            name.value = item?.name || '';
+            endpoint.value = item?.endpoint || '';
+            model.value = item?.model || '';
+            key.value = item ? readKey(item.id) : '';
+            remember.checked = item ? remembersKey(item.id) : false;
+            remove.disabled = !item;
+        };
+        selector.onchange();
         save(next => {
-            const id = existing?.id || crypto.randomUUID();
+            const id = selector.value || crypto.randomUUID();
             const value = { id, name: name.value.trim(), endpoint: endpoint.value.trim(), model: model.value.trim() };
-            if (!value.name || !value.model) throw new Error('请填写配置名和模型 ID。');
+            if (!value.name || !value.model) throw new Error('请填写方案名称和模型 ID。');
             apiEndpoint(value.endpoint);
             saveKey(id, key.value.trim(), remember.checked);
-            next.profiles = [...next.profiles.filter(profile => profile.id !== id), value];
+            next.profiles = selector.value ? profiles.map(p => p.id === id ? value : p) : [...profiles, value];
             next.activeProfile = id;
+            next.directionProfile = plan.value || id;
+            next.tagProfile = tags.value || id;
         });
     } else {
         const rosterDrafts = structuredClone(prefs.fanworkRoster || []);

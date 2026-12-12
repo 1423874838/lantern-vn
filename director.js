@@ -125,6 +125,16 @@ export function visualState(frames, origin, ledger) {
     const states = { sprite: {}, background: null, cg: [], activeNsfwPosition: '' };
     const indices = new Map(frames.map((frame, index) => [frame.id, index]));
     const limit = indices.get(origin) ?? 0;
+    let lastCast = -1;
+    for (const job of Object.values(ledger || {})) {
+        for (const [id, effect] of Object.entries(job.effects || {})) {
+            const index = indices.get(id);
+            if (index > lastCast && index < limit && Array.isArray(effect?.present)) {
+                states.present = Object.fromEntries(effect.present.map(p => [p.actor, (p.visible ? '在' : '不在') + '{{user}}视线内']));
+                lastCast = index;
+            }
+        }
+    }
     const events = Object.values(ledger || {}).flatMap(job => job.plan
         .filter(item => job.done?.[item.id] && indices.has(item.frame) && indices.get(item.frame) < limit));
     events.sort((a, b) => indices.get(a.frame) - indices.get(b.frame));
@@ -147,8 +157,29 @@ function applyState(state, item) {
     }
 }
 
-function parseSegmentEffect(row, segment) {
+// A missing snapshot means an older plan. An explicit empty snapshot clears the cast.
+export function parsePresence(raw, viewer = '') {
+    if (raw == null) return undefined;
+    const entries = typeof raw === 'string' ? raw.split(/\r?\n/).map(line => line.split(/[:：]/, 2))
+        : Array.isArray(raw) ? raw.map(p => typeof p === 'string' ? p.split(/[:：]/, 2) : [p?.actor || p?.name, p?.visible])
+        : typeof raw === 'object' ? Object.entries(raw) : [];
+    const result = new Map();
+    for (const [name, status] of entries) {
+        const actor = text(name, 80);
+        if (!actor || isViewerName(actor, viewer)) continue;
+        const state = String(status).replace(/\s/g, '');
+        const visible = status === true || /^(?:visible|在.*视线内|视线内)$/i.test(state);
+        if (!visible && status !== false && !/^(?:hidden|不在.*视线内|视线外)$/i.test(state)) continue;
+        result.set(normalizeLabel(actor), { actor, visible });
+    }
+    return [...result.values()];
+}
+
+function parseSegmentEffect(row, segment, viewer) {
     const effect = {};
+    const present = parsePresence(row?.present ?? row?.['在场角色'], viewer);
+    if (present) effect.present = present;
+    if ([1, 2, 3].includes(Number(row.rhythm))) effect.rhythm = Number(row.rhythm);
     if (row?.transition === true) effect.transition = true;
     if (Array.isArray(row?.exit)) {
         const exits = row.exit.filter(name => typeof name === 'string' && name.trim()).map(name => name.trim().slice(0, 80));
@@ -269,8 +300,18 @@ export function validatePlan(raw, segments, previous, kinds, memory, viewer, { f
         // Stage effects and CG coverage control display only. They cannot veto a local change.
         if (local.has(segment.id)) plan.push(...local.get(segment.id));
         if (effectsOut) {
-            const effect = parseSegmentEffect(row, segment);
-            if (effect) effectsOut[segment.id] = effect;
+            const effect = parseSegmentEffect(row, segment, viewer);
+            if (effect) {
+                effectsOut[segment.id] = effect;
+                // A long paragraph may span multiple dialogue pages. Do not replay one-shot cues.
+                for (const id of segment.frames.slice(1)) {
+                    const ongoing = {};
+                    if (effect.present) ongoing.present = effect.present;
+                    if (effect.rhythm) ongoing.rhythm = effect.rhythm;
+                    if (effect.transition) ongoing.transition = true;
+                    if (Object.keys(ongoing).length) effectsOut[id] = ongoing;
+                }
+            }
         }
         if (row.transition === true) {
             activeCgItem = null;
@@ -340,18 +381,18 @@ function batchOptions(count, perItem) {
     return { maxTokens: Math.min(32768, Math.max(4096, 512 + count * perItem)), timeoutMs: 300000 };
 }
 
-export async function planReply(completion, segments, state, memory, kinds, signal, { guide, reusable = [], viewer = '', fanworkRoster = [], cardHints = [], worldInfo = null, stageEffects = false } = {}) {
+export async function planReply(completion, segments, state, memory, kinds, signal, { guide, reusable = [], viewer = '', fanworkRoster = [], cardHints = [], worldInfo = null, trackCast = false } = {}) {
     signal?.throwIfAborted();
     const effects = {};
     if (!segments.length) return Object.assign([], { effects });
     const sprites = kinds.sprite ? localSprites(segments, state, memory, viewer, fanworkRoster) : new Map();
-    if (!kinds.background && !kinds.cg && !stageEffects) return Object.assign([...sprites.values()].flat(), { effects });
+    if (!kinds.background && !kinds.cg && !trackCast) return Object.assign([...sprites.values()].flat(), { effects });
     const reusableVisuals = reusable.filter(entry => entry.kind === 'background')
         .slice(0, 35).map(({ kind, visual }) => ({ kind, ...visual }));
     const packed = packSegments(segments);
     const allowedKinds = { background: !!kinds.background, cg: !!kinds.cg };
     const result = await completion(composeDecisionPrompt(guide), {
-        allowedKinds, previous: { background: state.background, cg: state.cg.slice(-18), activeNsfwPosition: state.activeNsfwPosition }, visualMemory: memory,
+        allowedKinds, previous: { present: state.present, background: state.background, cg: state.cg.slice(-18), activeNsfwPosition: state.activeNsfwPosition }, visualMemory: memory,
         worldInfo: worldInfo || undefined, cardHints: cardHints.slice(0, 8), fanworkRoster: fanworkRoster.slice(0, 24),
         viewer: { name: viewer }, reusableVisuals, ...packed,
     }, signal, batchOptions(segments.length, 160));
@@ -403,11 +444,11 @@ export async function makeBatchTags(completion, requests, signal, {
     const rows = orderedResults(parseJson(raw)?.tags, tasks.map(task => task.id), '批量标签');
     // Validate the complete set before saving any tags or spending Anlas.
     return new Map(rows.map((row, i) => {
-        if (typeof row.positive !== 'string' || !row.positive.trim() || typeof row.negative !== 'string'
+        if (typeof row.positive !== 'string' || !row.positive.trim()
             || (row.kind != null && row.kind !== tasks[i].kind)) {
             throw new Error('任务 ' + row.id + ' 的标签或素材类型无效。');
         }
-        return [requests[i].item.id, { positive: text(row.positive, 3500), negative: text(row.negative, 1400) }];
+        return [requests[i].item.id, { positive: text(row.positive, 3500) }];
     }));
 }
 
@@ -433,7 +474,7 @@ export async function makeTags(completion, template, item, segment, memory, sign
     const parsed = parseJson(raw);
     const positive = text(parsed?.positive, 3500);
     if (!positive) throw new Error('副 API 没有生成有效的正面标签。');
-    return { positive, negative: text(parsed.negative, 1400) };
+    return { positive };
 }
 
 export function previousSpriteId(frames, item, room) {
@@ -453,7 +494,7 @@ export function previousSpriteId(frames, item, room) {
     return previous || room.cast?.find(member => actorNamesMatch(member.actor, actor))?.id;
 }
 
-export function effectiveCues(frames, cursor, ledger) {
+export function effectiveCues(frames, cursor, ledger, inferEyes = false) {
     const marks = new Map();
     const effectMarks = new Map();
     for (const job of Object.values(ledger || {})) {
@@ -478,6 +519,8 @@ export function effectiveCues(frames, cursor, ledger) {
     const actor = frames[cursor]?.actor;
     const sprites = new Map();
     const currentEffects = frames[cursor] ? effectMarks.get(frames[cursor].id) : null;
+    let present = currentEffects?.present ?? frames[cursor]?.present;
+    let eyeState;
     const exited = [];
     const seenPresence = [];
     const hasSeen = name => seenPresence.some(item => actorNamesMatch(item, name));
@@ -487,12 +530,20 @@ export function effectiveCues(frames, cursor, ledger) {
         const cue = marks.get(frame.id);
         const eff = effectMarks.get(frame.id);
         if (index === cursor) cg = cue?.cg;
+        if (present === undefined && frames[cursor]?.role === 'choices' && frame.message === frames[cursor].message) {
+            present = eff?.present ?? frame.present;
+        }
+        if (!eyeState) {
+            const fx = frame.fx || eff?.fx;
+            if (fx === 'sleep' || fx === 'wake') eyeState = { fx, index };
+            else if (inferEyes && frame.eyeCue) eyeState = { fx: frame.eyeCue, index };
+        }
         if (!background) background = cue?.background;
         if (!hasWeather && eff && Object.hasOwn(eff, 'weather')) {
             weather = eff.weather;
             hasWeather = true;
         }
-        if (eff?.exit?.length) {
+        if (!present && eff?.exit?.length) {
             for (const leaving of eff.exit) {
                 if (!hasSeen(leaving) && !isExited(leaving)) exited.push(leaving);
             }
@@ -510,7 +561,7 @@ export function effectiveCues(frames, cursor, ledger) {
     }
     return {
         background, sprite: sprites.get(normalizeLabel(actor)), sprites, cg,
-        exited,
+        exited, present, eyeState, rhythm: currentEffects?.rhythm,
         transition: Boolean(currentEffects?.transition),
         weather: hasWeather ? weather : undefined,
         fx: currentEffects?.fx,
@@ -594,9 +645,20 @@ export function stageSprites(frames, cursor, room, assets, directed, viewer = ''
     }
     if (!frame) register(byId.get(room.sprite), 0, -1);
 
+    if (directed?.present && frame?.sprite !== null && room.scenes?.[frame?.id]?.sprite !== null) {
+        for (const { actor } of directed.present) {
+            if (findCandidate(actor) || isSuppressed(actor)) continue;
+            const id = directedSpriteFor(normalizeLabel(actor)) || room.cast?.find(p => actorNamesMatch(p.actor, actor))?.id;
+            register(byId.get(id || room.sprite), -1, -1);
+        }
+    }
+
     // Keep strictly top 3 by most-recent speaking turn (falling back to appearance recency)
     candidates.sort((a, b) => (b.spokenAt - a.spokenAt) || (b.recency - a.recency) || a.actor.localeCompare(b.actor));
-    return candidates.slice(0, 3)
+    return candidates.filter(view => !directed?.present || directed.present.some(p => actorNamesMatch(p.actor, view.actor))).slice(0, 3)
         .sort((a, b) => a.actor.localeCompare(b.actor))
-        .map(({ asset, actor, speaking }) => ({ asset, actor, speaking }));
+        .map(({ asset, actor, speaking }) => ({
+            asset, actor, speaking,
+            visible: directed?.present?.find(p => actorNamesMatch(p.actor, actor))?.visible ?? true,
+        }));
 }

@@ -45,13 +45,19 @@ export function inferBeatEffects(frame) {
     const raw = frame?.text || '';
     if (!raw) return {};
     const out = {};
+    if (/达到高潮|绝顶|射精|高潮来临|攀上顶峰|脑海一片空白/.test(raw)) return { fx: 'peak' };
+    if (/剧烈撞击|猛烈撞击|疯狂抽动|急速冲刺|剧烈颠簸|疾速奔跑/.test(raw)) out.rhythm = 3;
+    else if (/缓慢抽动|插入|轻轻摇晃|摇摇晃晃|轻微颠簸/.test(raw)) out.rhythm = 1;
+    else if (/反复撞击|节奏加快|连续抽动|奔跑|颠簸/.test(raw)) out.rhythm = 2;
     if (/！？|？！|\?!|!\?/.test(raw)) {
         out.fx = 'shake';
         out.motion = { actor: frame.actor || '', type: 'shake' };
         out.emote = { actor: frame.actor || '', type: 'shock', count: emoteCountForIntensity(0, raw) };
         return out;
     }
-    if (/射精|射了出来|射入|内射|颜射|口爆|高潮|绝顶|脑海一片空白|达到顶峰|喷涌而出/.test(raw)) out.fx = 'rapid-flash';
+    if (/射了出来|射入|内射|颜射|口爆|高潮|达到顶峰|喷涌而出/.test(raw)) out.fx = 'peak';
+    else if (/视线模糊|一阵眩晕|眼前一花/.test(raw)) out.fx = 'focus';
+    else if (/暖光洒|回忆涌|阳光穿过/.test(raw)) out.fx = 'glow';
     else if (/剧烈撞击|猛烈撞击|狠狠撞|用力顶|猛地一顶|深处撞|撞得|轰隆|巨响|剧烈震动|雷鸣|砰！|啪！/.test(raw)) out.fx = 'shake';
     else if (/刺眼.*光|白光一闪|闪电划破|强光/.test(raw)) out.fx = 'flash';
 

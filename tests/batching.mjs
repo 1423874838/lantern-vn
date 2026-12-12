@@ -54,7 +54,7 @@ test('31 segments and 13 new images use one request per stage, including an exte
             if (task.kind === 'cg') assert.equal(task.camera, 'first-person');
         }
         return JSON.stringify({ tags: data.tasks.map(({ id }, i) => ({
-            id, positive: 'image ' + i, negative: '',
+            id, positive: 'image ' + i,
         })).reverse() });
     };
     const plan = await planReply(complete, segments, state, {}, kinds, null, { guide: 'CUSTOM_PLAN' });
@@ -68,7 +68,7 @@ test('31 segments and 13 new images use one request per stage, including an exte
     }));
     const tags = await makeBatchTags(complete, tasks, null, { templates, guide: 'CUSTOM_TAG' });
     assert.deepEqual(calls, ['plan', 'tags']);
-    plan.forEach((item, i) => assert.deepEqual(tags.get(item.id), { positive: 'image ' + i, negative: '' }));
+    plan.forEach((item, i) => assert.deepEqual(tags.get(item.id), { positive: 'image ' + i }));
 });
 
 test('skip empty batches and include only the needed template for one remaining task', async () => {
@@ -79,16 +79,16 @@ test('skip empty batches and include only the needed template for one remaining 
         assert.equal(data.tasks.length, 1);
         return JSON.stringify({ tags: [{ id: data.tasks[0].id, positive: 'bookshop', negative: 'people' }] });
     }, requests.slice(1), null, { templates });
-    assert.deepEqual(result.get(requests[1].item.id), { positive: 'bookshop', negative: 'people' });
+    assert.deepEqual(result.get(requests[1].item.id), { positive: 'bookshop' });
 });
 
 test('reject malformed batches before returning any tags', async () => {
-    const a = { id: 't1', positive: 'sky', negative: '' };
+    const a = { id: 't1', positive: 'sky' };
     const b = { ...a, id: 't2' };
     for (const [tags, expected] of [
         [[a], /缺少/], [[a, a], /重复/], [[a, { ...b, id: 's2' }], /未知/],
         [[a, { ...b, positive: ' ' }], /无效/], [[a, { ...b, kind: 'sprite' }], /无效/],
-        [[a, { ...b, negative: [] }], /无效/],
+        [[a, { ...b, positive: [] }], /无效/],
     ]) {
         await assert.rejects(makeBatchTags(async () => JSON.stringify({ tags }), requests, null), expected);
     }

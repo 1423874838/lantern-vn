@@ -54,14 +54,43 @@ export async function novelBalance(context, key, signal, request = fetch) {
         percent, extra, unavailable: usage?.isNegative === true };
 }
 
+function sideEndpoint(endpoint, key) {
+    return {
+        chat_completion_source: 'openai',
+        reverse_proxy: apiEndpoint(endpoint).replace(/\/chat\/completions$/, ''),
+        proxy_password: key,
+    };
+}
+
+export async function sideModels(context, endpoint, key, signal, request = fetch) {
+    const body = sideEndpoint(endpoint, key);
+    const timeout = AbortSignal.timeout(30000);
+    let response;
+    try {
+        response = await request('/api/backends/chat-completions/status', {
+            method: 'POST', credentials: 'same-origin', redirect: 'error',
+            headers: context.getRequestHeaders(), body: JSON.stringify(body),
+            signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+        });
+    } catch {
+        throw new Error('无法通过酒馆获取模型，请检查后端连接。');
+    }
+    if (!response.ok) throw new Error(`获取模型失败（HTTP ${response.status}），请检查地址和密钥。`);
+    const result = await response.json().catch(() => null);
+    const rows = Array.isArray(result) ? result : result?.data ?? result?.models;
+    if (result?.error || !Array.isArray(rows)) throw new Error('酒馆未返回模型列表，可手动填写模型 ID。');
+    const ids = rows.map(row => typeof row === 'string' ? row : row?.id || row?.name)
+        .filter(id => typeof id === 'string' && id.trim() && id.length <= 256).map(id => id.trim());
+    if (!ids.length) throw new Error('该端点未列出可用模型，可手动填写模型 ID。');
+    return [...new Set(ids)].sort((a, b) => a.localeCompare(b));
+}
+
 export async function sideCompletion(context, profile, system, data, signal, options = {}) {
     if (!profile || !profile.model?.trim()) throw new Error('请在「设置 → 副 API」保存并选用一个模型配置。');
     // The Tavern OpenAI adapter appends /chat/completions to the configured base URL.
     // Keep this call on the same-origin generation route even if the backend fails.
-    const endpoint = apiEndpoint(profile.endpoint).replace(/\/chat\/completions$/, '');
     const payload = {
-        type: 'quiet', chat_completion_source: 'openai', reverse_proxy: endpoint,
-        proxy_password: options.key ?? readKey(profile.id),
+        type: 'quiet', ...sideEndpoint(profile.endpoint, options.key ?? readKey(profile.id)),
         model: profile.model.trim(), stream: false, temperature: 0.2, max_tokens: options.maxTokens || 4096,
         messages: [{ role: 'system', content: system }, { role: 'user', content: JSON.stringify(data) }],
     };

@@ -13,12 +13,12 @@ export const MODELS = {
 export const SIZE = IMAGE_SIZES;
 export const DEMO_ACTOR = '林汐';
 
-export const FX_TYPES = new Set(['shake', 'heavy-shake', 'flash', 'rapid-flash', 'red-flash', 'fade', 'sepia', 'mono', 'blur', 'heartbeat']);
+export const FX_TYPES = new Set(['shake', 'heavy-shake', 'flash', 'rapid-flash', 'red-flash', 'fade', 'sepia', 'mono', 'blur', 'heartbeat', 'sleep', 'wake', 'peak', 'focus', 'glow']);
 export const WEATHER_TYPES = new Set(['rain', 'snow', 'petals', 'fireflies', 'dust']);
 export const MOTION_TYPES = new Set(['jump', 'shake', 'nod', 'shiver', 'lean', 'slump', 'bounce', 'enter-left', 'enter-right']);
 export const EMOTE_TYPES = new Set(['shock', 'heart', 'sweat', 'anger', 'question', 'sparkle', 'music', 'ellipsis']);
 
-const cuePattern = /\[\[(bg|background|sprite|cg|fx|weather|motion|emote|exit|transition)\s*:\s*([^\]\r\n]{1,100})\]\]/gi;
+const cuePattern = /\[\[(bg|background|sprite|cg|fx|weather|motion|emote|exit|transition|rhythm)\s*:\s*([^\]\r\n]{1,100})\]\]/gi;
 const spokenBlock = /<([\p{L}\p{N}_][\p{L}\p{M}\p{N}_ .·'’\-]{0,63}|\{\{\s*user\s*\}\})\s*>([\s\S]*?)\\?<\/\1\s*>/giu;
 const controls = /<(think|analysis|ta_time|bbs_start|bbs_end|bbi_image|ournotes)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
 const detailsBlockPattern = /<details\b[^>]*>\s*<summary\b[^>]*>([\s\S]*?)<\/summary\s*>([\s\S]*?)(?:<\/details\s*>|(?=<details\b)|$)/gi;
@@ -125,7 +125,7 @@ function readReply(raw) {
 }
 
 export async function filterStory(chat, rules) {
-    const raw = chat.map(item => item && !item.is_system && typeof item.mes === 'string' ? item.mes : '');
+    const raw = chat.map(item => item && !item.is_system && !item.is_user && typeof item.mes === 'string' ? item.mes : '');
     const replies = raw.map(readReply);
     // Keep the former filtered message key for already saved direction jobs,
     // per-page artwork and reading positions. Do both passes in one bounded worker.
@@ -133,7 +133,7 @@ export async function filterStory(chat, rules) {
     const offsets = replies.map((reply, i) => reply.prose === raw[i] ? i : inputs.push(reply.prose) - 1);
     const values = await filterText(inputs, rules);
     return replies.map((reply, i) => ({
-        ...reply, keyText: values[i], prose: chat[i]?.is_user ? reply.prose : values[offsets[i]],
+        ...reply, keyText: values[i], prose: values[offsets[i]],
     }));
 }
 
@@ -219,10 +219,19 @@ function parseTargetedCue(value, allowedSet) {
     return allowedSet.has(clean) ? { actor: '', type: clean } : null;
 }
 
+function inferEyes(text, role) {
+    if (role === 'actor' || role === 'player') return;
+    const line = text.trim().replace(/^[（(【\s]+/, '');
+    if (/^(?:我|你|自己|始终|终于|再次|缓缓|慢慢|不知不觉|疲惫|意识|眼前|闭|睁|醒|睡|入睡)/.test(line)) {
+        if (/(?:睁开|睁眼|醒来|苏醒|醒了|恢复意识)/.test(line)) return 'wake';
+        if (/(?:闭(?:上|起|合)?(?:了)?(?:双|两)?眼|睡着|睡去|入睡|陷入沉睡|意识渐渐模糊)/.test(line)) return 'sleep';
+    }
+}
+
 export function buildStory(messages, otherActors = [], viewer = '', filtered = null) {
     const frames = [];
     const repeats = new Map();
-    const speakers = new Map([...messages.filter(item => item && !item.is_user).map(item => item.name), ...otherActors]
+    const speakers = new Map([...messages.filter(item => item && !item.is_user && !item.is_system).map(item => item.name), ...otherActors]
         .filter(Boolean).map(name => [normalizeLabel(name), name]));
     let recentSpeaker = '';
     let background;
@@ -233,12 +242,11 @@ export function buildStory(messages, otherActors = [], viewer = '', filtered = n
     let spatialState = '';
     let appearanceState = '';
     for (const [message, source] of messages.entries()) {
-        if (!source || source.is_system || typeof source.mes !== 'string') continue;
+        if (!source || source.is_system || source.is_user || typeof source.mes !== 'string') continue;
         const reply = filtered?.[message] ?? readReply(source.mes);
         const key = messageKey(source, reply.keyText);
         const occurrence = repeats.get(key) || 0;
         repeats.set(key, occurrence + 1);
-        const role = source.is_user ? 'player' : 'actor';
         const { states: stateStore, choices: replyChoices } = reply;
         const text = sentenceText(reply.prose);
         let part = 0;
@@ -250,13 +258,14 @@ export function buildStory(messages, otherActors = [], viewer = '', filtered = n
         let pendingEmote = null;
         let pendingExit = null;
         let pendingTransition = false;
+        let rhythm = 0;
         let hasVisualCue = false;
         function push(segment) {
             for (const block of dialogueBlocks(clearFormatting(segment))) {
                 const beats = splitBeats(clearFormatting(block.text), block.type ? undefined : speakers);
                 for (const { text: beat, segment, narration, speaker: identified } of beats) {
                     let name = block.type === 'speech' ? block.name : narration ? '' : identified || '';
-                    const player = name && (role === 'player' || isViewerName(name, viewer));
+                    const player = name && isViewerName(name, viewer);
                     if (player && viewer) name = viewer;
                     if (name && !player && normalizeLabel(name) !== normalizeLabel(recentSpeaker)) {
                         if (spriteActor && spriteActor !== normalizeLabel(name)) sprite = undefined;
@@ -266,9 +275,9 @@ export function buildStory(messages, otherActors = [], viewer = '', filtered = n
                     const kind = block.type === 'inner' ? 'inner' : name ? player ? 'player' : 'actor' : 'narration';
                     frames.push({
                         id: `${key}-${occurrence}:${part++}`, message, segment: segmentOffset + segment,
-                        speaker: kind === 'inner' ? '' : name, role: kind, sourceRole: role, actor: recentSpeaker,
+                        speaker: kind === 'inner' ? '' : name, role: kind, sourceRole: 'actor', actor: recentSpeaker,
                         text: beat.replace(/\*\*([^*]+)\*\*|__([^_]+)__/g, '$1$2'),
-                        background, sprite, cg,
+                        background, sprite, cg, rhythm, eyeCue: inferEyes(beat, kind),
                         weather, screenFilter,
                         fx: pendingFx, motion: pendingMotion, emote: pendingEmote,
                         exit: pendingExit, transition: pendingTransition,
@@ -294,7 +303,6 @@ export function buildStory(messages, otherActors = [], viewer = '', filtered = n
                 else if (stateKind === 'appearance') appearanceState = stateVal;
                 continue;
             }
-            if (role !== 'actor') continue;
             hasVisualCue = true;
             const kind = match[3].toLowerCase();
             const value = match[4].trim();
@@ -316,14 +324,15 @@ export function buildStory(messages, otherActors = [], viewer = '', filtered = n
                 } else if (FX_TYPES.has(norm)) {
                     pendingFx = norm;
                 }
-            } else if (kind === 'motion') pendingMotion = clear ? null : parseTargetedCue(value, MOTION_TYPES);
+            } else if (kind === 'rhythm') rhythm = [1, 2, 3].includes(+value) ? +value : 0;
+            else if (kind === 'motion') pendingMotion = clear ? null : parseTargetedCue(value, MOTION_TYPES);
             else if (kind === 'emote') pendingEmote = clear ? null : parseTargetedCue(value, EMOTE_TYPES);
             else if (kind === 'exit') pendingExit = clear ? null : value;
             else if (kind === 'transition') pendingTransition = !clear && !['false', '0'].includes(norm);
         }
         push(text.slice(end));
         if (!part && hasVisualCue) push('（场景切换）');
-        if (role === 'actor' && replyChoices.length) {
+        if (replyChoices.length) {
             frames.push({
                 id: `${key}-${occurrence}:choices`,
                 message,
