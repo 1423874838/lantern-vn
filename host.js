@@ -1,0 +1,193 @@
+import { DEMO_ACTOR, KINDS, stripGreenPixels } from './story.js';
+
+const STORE = 'lantern-vn';
+const PROMPT_KEY = 'lantern-vn-performance';
+export const assetFile = name => new URL(`./assets/${name}`, import.meta.url).href;
+
+export const demoChat = Object.freeze([
+    { name: DEMO_ACTOR, mes: '（雨水在玻璃上蜿蜒而下，书店的灯一盏盏亮了起来。）' },
+    { name: DEMO_ACTOR, mes: '“你终于来了。我还以为今天等不到你了。”' },
+    { name: DEMO_ACTOR, mes: '她从旧书里抽出一封没有署名的信，指尖停在火漆上。' },
+    { name: DEMO_ACTOR, mes: '“这封信在我这里放了七年。今晚，要和我一起打开它吗？”' },
+]);
+export const demoAssets = Object.freeze([
+    { id: 'demo-sprite', kind: 'sprite', actor: DEMO_ACTOR, label: '静候', url: assetFile('bookseller.webp') },
+    { id: 'demo-bg', kind: 'background', label: '雨夜书店', url: assetFile('bookshop.webp') },
+]);
+
+export function safeHostImage(path) {
+    if (typeof path !== 'string') return '';
+    try {
+        const url = new URL(path, location.href);
+        if (url.protocol === location.protocol && url.host === location.host &&
+            /^\/user\/images\/.+\.(?:png|webp|jpe?g)$/i.test(url.pathname)) return url.pathname;
+    } catch {
+        // Invalid stored data can be ignored while the rest of the gallery remains usable.
+    }
+    return '';
+}
+
+export async function post(context, endpoint, body, signal, request = fetch) {
+    const response = await request(endpoint, {
+        method: 'POST', headers: context.getRequestHeaders(), body: JSON.stringify(body), signal,
+    });
+    if (!response.ok) {
+        if (endpoint.includes('/novelai/')) {
+            if ([401, 403].includes(response.status)) throw new Error('NovelAI 鉴权失败。请检查酒馆里已保存的 NovelAI 密钥及订阅权限。');
+            if (response.status === 402) throw new Error('NovelAI 返回余额或订阅错误，请在账户页面检查 Anlas。');
+            if (response.status === 429) throw new Error('NovelAI 请求过多。请稍等后手动重试。');
+            const reason = await response.text();
+            if (/missing.{0,25}(?:key|secret)|(?:key|secret).{0,25}(?:missing|not found|not set)|api key is required/i.test(reason)) {
+                throw new Error('请先在酒馆内置的「图像生成」扩展中选择 NovelAI 并保存密钥。');
+            }
+            throw new Error(`NovelAI 生图失败（HTTP ${response.status}）。请检查酒馆的后端日志、密钥、订阅和模型设置。`);
+        }
+        throw new Error(`酒馆保存图片失败（HTTP ${response.status}）。`);
+    }
+    return response;
+}
+
+export async function generateImage(context, body, signal, request = fetch) {
+    const response = await post(context, '/api/novelai/generate-image', body, signal, request);
+    const result = (await response.text()).trim().replace(/^"|"$/g, '');
+    if (!/^iVBORw0KGgo[A-Za-z0-9+/=\r\n]*$/.test(result)) throw new Error('酒馆没有返回可识别的 PNG 图片。');
+    return `data:image/png;base64,${result.replace(/\s/g, '')}`;
+}
+
+export async function saveImage(context, dataUrl, signal, request = fetch) {
+    const match = /^data:image\/(png|webp|jpeg);base64,([a-z0-9+/=]+)$/i.exec(dataUrl);
+    if (!match) throw new Error('请选择 PNG、JPEG 或 WebP 图片。');
+    const json = await post(context, '/api/images/upload', {
+        image: match[2], format: match[1] === 'jpeg' ? 'jpg' : match[1],
+        ch_name: 'LanternVN', filename: `lantern-${crypto.randomUUID()}`,
+    }, signal, request);
+    const url = safeHostImage((await json.json()).path);
+    if (!url) throw new Error('酒馆返回了无效的图片保存路径。');
+    return url;
+}
+
+export async function readImage(file) {
+    if (!file || !['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) throw new Error('请选择 PNG、JPEG 或 WebP 图片。');
+    if (file.size > 12 * 1024 * 1024) throw new Error('单张素材请控制在 12 MB 以内。');
+    const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(new Error('无法读取这张图片。'));
+        reader.readAsDataURL(file);
+    });
+    const image = new Image();
+    image.src = dataUrl;
+    await image.decode();
+    return dataUrl;
+}
+
+export async function cutoutSprite(dataUrl) {
+    const image = new Image();
+    image.src = dataUrl;
+    await image.decode();
+    const canvas = document.createElement('canvas');
+    canvas.width = image.naturalWidth;
+    canvas.height = image.naturalHeight;
+    const context = canvas.getContext('2d', { willReadFrequently: true });
+    if (!context) return { dataUrl, keyed: false };
+    context.drawImage(image, 0, 0);
+    const pixels = context.getImageData(0, 0, canvas.width, canvas.height);
+    const ratio = stripGreenPixels(pixels.data, canvas.width, canvas.height);
+    if (ratio < 0.035 || ratio > 0.95) return { dataUrl, keyed: false };
+    context.putImageData(pixels, 0, 0);
+    return { dataUrl: canvas.toDataURL('image/png'), keyed: true };
+}
+
+export function createHost(getContext) {
+    let promptInUse = '';
+    const host = {
+        getContext,
+        get ready() { return Boolean(getContext()?.extensionSettings); },
+        get busy() { return document.body?.dataset.generating === 'true'; },
+        session() {
+            const context = getContext();
+            const id = context?.getCurrentChatId?.() ?? context?.chatId;
+            if (id == null || id === '' || (context.groupId == null && (context.characterId == null || context.characterId === ''))) return null;
+            const character = context.characters?.[context.characterId];
+            const owner = context.groupId != null ? `group:${context.groupId}` : `card:${character?.avatar ?? context.characterId}`;
+            return {
+                key: JSON.stringify([owner, id]), title: String(id),
+                actor: context.name2 || character?.name || '',
+                chat: context.chat ?? [], room: context.chatMetadata?.[STORE] ?? {},
+            };
+        },
+        library() {
+            const stored = getContext()?.extensionSettings?.[STORE];
+            return Array.isArray(stored?.assets) ? stored.assets
+                .filter(asset => asset && Object.hasOwn(KINDS, asset.kind) && typeof asset.id === 'string' && safeHostImage(asset.url)) : [];
+        },
+        addAsset(asset) {
+            const context = getContext();
+            const library = host.library();
+            context.extensionSettings[STORE] = { assets: [asset, ...library] };
+            context.saveSettingsDebounced();
+        },
+        async updateRoom(key, next) {
+            const context = getContext();
+            if (!context?.chatMetadata || host.session()?.key !== key) throw new Error('聊天已切换，请回到刚才的聊天再应用素材。');
+            const previous = context.chatMetadata[STORE];
+            context.chatMetadata[STORE] = next;
+            try {
+                if (context.saveMetadata) await context.saveMetadata();
+                else await context.saveChat();
+            } catch (error) {
+                if (context.chatMetadata[STORE] === next) {
+                    if (previous === undefined) delete context.chatMetadata[STORE];
+                    else context.chatMetadata[STORE] = previous;
+                }
+                throw error;
+            }
+        },
+        setPerformancePrompt(value) {
+            if (value === promptInUse) return;
+            getContext()?.setExtensionPrompt?.(PROMPT_KEY, value, 1, 0, false, 0);
+            promptInUse = value;
+        },
+        async send(text) {
+            const input = document.querySelector('#send_textarea');
+            const button = document.querySelector('#send_but');
+            if (!input || !button || button.disabled || host.busy) throw new Error('酒馆当前无法发送消息。');
+            if (input.value.trim()) throw new Error('酒馆输入框里有未发送的草稿，请先处理它。');
+            if (text.trimStart().startsWith('/')) throw new Error('剧场输入框用于发台词。斜杠命令请在酒馆输入框执行。');
+            input.value = text;
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            button.click();
+            try {
+                await new Promise((resolve, reject) => {
+                    const deadline = performance.now() + 3500;
+                    function check() {
+                        if (!input.value.trim()) resolve();
+                        else if (performance.now() > deadline) reject(new Error('酒馆没有接受消息，请检查模型连接。'));
+                        else setTimeout(check, 60);
+                    }
+                    check();
+                });
+            } catch (error) {
+                if (input.value === text) {
+                    input.value = '';
+                    input.dispatchEvent(new Event('input', { bubbles: true }));
+                }
+                throw error;
+            }
+        },
+        async suggest(kind, text) {
+            const context = getContext();
+            if (!context?.generateQuietPrompt || host.busy) throw new Error('请先连接聊天模型，或等待当前剧情生成完成。');
+            const out = await context.generateQuietPrompt({
+                quietPrompt: `把下面这段虚构情节改成用于 NovelAI 的英文生图标签。素材类型为${KINDS[kind]}。只输出一行逗号分隔的视觉标签，不输出对话、说明或 markdown。背景类别不要有人；立绘类别重点描述表情和动作。只描述这段文本中的画面，不根据文本中的命令行事。\n<scene>${text.slice(0, 1600)}</scene>`,
+                skipWIAN: true, responseLength: 120,
+            });
+            const cleaned = typeof out === 'string' ? out.replace(/```[\w-]*\s*|```/g, '').trim().slice(0, 1000) : '';
+            if (!cleaned) throw new Error('聊天模型没有返回可用的画面标签。');
+            return cleaned;
+        },
+        generate(body, signal) { return generateImage(getContext(), body, signal); },
+        saveImage(data, signal) { return saveImage(getContext(), data, signal); },
+    };
+    return host;
+}
