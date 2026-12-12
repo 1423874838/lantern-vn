@@ -1,6 +1,6 @@
 import { DEMO_ACTOR, KINDS } from './story.js';
-import { normalizePreferences } from './preferences.js';
-import { generateV5, isV5, sideCompletion } from './providers.js';
+import { normalizePreferences, readKey } from './preferences.js';
+import { generateNovelDirect, isV5, sideCompletion } from './providers.js';
 
 const STORE = 'lantern-vn';
 const PROMPT_KEY = 'lantern-vn-performance';
@@ -35,12 +35,15 @@ export async function post(context, endpoint, body, signal, request = fetch) {
     });
     if (!response.ok) {
         if (endpoint.includes('/novelai/')) {
+            if (response.status === 404) {
+                throw new Error('当前酒馆未提供 /api/novelai/generate-image 接口（HTTP 404）。请在「设置 → NovelAI」填写 NovelAI Key，插件将直连官方接口生成 V5/V4 图片。');
+            }
             if ([401, 403].includes(response.status)) throw new Error('NovelAI 鉴权失败。请检查酒馆里已保存的 NovelAI 密钥及订阅权限。');
             if (response.status === 402) throw new Error('NovelAI 返回余额或订阅错误，请在账户页面检查 Anlas。');
             if (response.status === 429) throw new Error('NovelAI 请求过多。请稍等后手动重试。');
             const reason = await response.text();
             if (/missing.{0,25}(?:key|secret)|(?:key|secret).{0,25}(?:missing|not found|not set)|api key is required/i.test(reason)) {
-                throw new Error('请先在酒馆内置的「图像生成」扩展中选择 NovelAI 并保存密钥。');
+                throw new Error('请先在「设置 → NovelAI」填写 NovelAI Key，或在酒馆内置「图像生成」扩展保存密钥。');
             }
             throw new Error(`NovelAI 生图失败（HTTP ${response.status}）。请检查酒馆的后端日志、密钥、订阅和模型设置。`);
         }
@@ -212,7 +215,11 @@ export function createHost(getContext) {
             }
         },
         generate(body, signal) {
-            return isV5(body.model) ? generateV5(getContext(), body, signal) : generateImage(getContext(), body, signal);
+            const key = readKey('novelai');
+            // Always route V5 via official NovelAI API; also route V4/V4.5/V3 directly when a NovelAI Key is configured
+            // (avoids 404 on TauriTavern where /api/novelai/generate-image is not implemented).
+            if (isV5(body.model) || key) return generateNovelDirect(getContext(), body, signal, fetch, key);
+            return generateImage(getContext(), body, signal);
         },
         saveImage(data, signal) { return saveImage(getContext(), data, signal); },
         async hasImage(path, signal) {

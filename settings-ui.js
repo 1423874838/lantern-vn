@@ -80,8 +80,9 @@ export function showSettings(container, theater, selected = 'general') {
         const speed = add('自动播放基础停留时间（毫秒）', 'number', prefs.autoplayMs, { min: 500, max: 10000, step: 100, required: true });
         const kindFields = Object.fromEntries(Object.entries(KINDS).map(([key, label]) => [key, add(`编排时生成${label}`, 'checkbox', prefs.kinds[key])]));
         help('自动编排只处理剧场打开后收到的完整回复。手动编排处理当前回复。发生变化的项目才请求生图，可能消耗 Anlas。桌面快捷键：Space/→ 推进、← 回退、A 自动、按住 Ctrl 快进、H 隐藏界面。');
+        action('查看当前编排', () => theater.openPane('direction'));
         action('编排当前回复', () => void theater.directReply({ manual: true })).disabled = theater.demo;
-        action('取消当前编排', () => theater.directionRequest?.abort());
+        action('取消当前编排', () => void theater.cancelDirection()).disabled = theater.demo;
         save(next => {
             next.typewriterSpeed = Number(typewriter.value);
             next.stageEffects = stageEffects.checked;
@@ -157,9 +158,9 @@ export function showSettings(container, theater, selected = 'general') {
         const scale = add('提示词引导强度', 'number', options.scale, { min: 1, max: 10, step: 0.1, required: true });
         const sizes = Object.fromEntries(Object.entries(KINDS).map(([kind, label]) => [kind, ['宽', '高'].map((axis, i) =>
             add(`${label}${axis}度`, 'number', options.sizes[kind][i], { min: 64, max: 2048, step: 64, required: true }))]));
-        const key = add('NovelAI V5 Key', 'password', readKey('novelai'), { maxLength: 500, autocomplete: 'off' });
+        const key = add('NovelAI Key（V5 / V4 通用）', 'password', readKey('novelai'), { maxLength: 500, autocomplete: 'off' });
         const remember = add('在当前设备记住 NovelAI Key', 'checkbox', remembersKey('novelai'));
-        help('立绘与角色 CG 默认使用 V5（通过酒馆代理并使用此页填写的 NovelAI Key）；场景背景默认使用 V4（沿用酒馆内置图像生成的密钥）。未勾选记住时，V5 Key 仅在当前会话可用。');
+        help('立绘与角色 CG 默认使用 V5（立绘原生透明底），场景背景默认使用 V4。填写此处的 NovelAI Key 后，V5 与 V4 均优先经酒馆 /proxy 或直连 NovelAI 官方接口生成（自动规避旧版 TauriTavern 无 /api/novelai 导致的 404 错误）。未勾选记住时，Key 仅在当前会话可用。');
         save(next => {
             const dimensions = Object.fromEntries(Object.entries(sizes).map(([kind, fields]) => [kind, fields.map(field => field.valueAsNumber)]));
             for (const [kind, [width, height]] of Object.entries(dimensions)) if (width * height > 3145728) throw new Error(`${KINDS[kind]}的总像素不能超过 3,145,728。`);

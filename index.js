@@ -14,6 +14,7 @@ const markup = `
         <nav class="lv-tools" aria-label="剧场工具">
             <button type="button" data-action="hideUi" title="隐藏界面纯享画面（H）">隐藏</button>
             <button type="button" data-action="history">回看</button>
+            <button type="button" data-action="direction" title="查看正则处理后的文本与当前编排结果"><span class="lv-tool-suffix">当前</span>编排</button>
             <button type="button" data-action="library">素材<span class="lv-tool-suffix">库</span></button>
             <button type="button" class="lv-studio-button" data-action="studio"><span aria-hidden="true">✦</span> 生图</button>
             <button type="button" data-action="settings" aria-label="设置"><span class="lv-settings-word">设置</span><span class="lv-settings-icon" aria-hidden="true">⚙</span></button>
@@ -58,6 +59,7 @@ const markup = `
     <section class="lv-drawer" data-ui="drawer" aria-label="剧场面板" hidden>
         <div class="lv-drawer-head"><h2 data-ui="drawerTitle"></h2><button type="button" class="lv-close" data-action="drawerClose" aria-label="关闭面板">×</button></div>
         <div class="lv-drawer-body" data-ui="historyPane" hidden></div>
+        <div class="lv-drawer-body" data-ui="directionPane" hidden></div>
         <div class="lv-drawer-body" data-ui="settingsPane" hidden></div>
         <div class="lv-drawer-body" data-ui="libraryPane" hidden>
             <div class="lv-filter" aria-label="素材分类">
@@ -101,7 +103,7 @@ const markup = `
     </section>
 </div>`;
 
-const paneTitles = { history: '剧情回看', library: '素材库', studio: 'NovelAI 生图', settings: '设置' };
+const paneTitles = { history: '剧情回看', direction: '当前编排', library: '素材库', studio: 'NovelAI 生图', settings: '设置' };
 
 function element(tag, className, text) {
     const node = document.createElement(tag);
@@ -162,6 +164,8 @@ class Theater {
         this.lastPaintedFrameId = null;
         this.bgFadeTimer = null;
         this.fxTimer = null;
+        this.activeDirectionJobKey = null;
+        this.discardedJobs = new Set();
         this.ambient = new AmbientCanvas(this.ui.particles);
         const form = this.ui.studioForm.elements;
         this.setStudioModel(modelForKind(this.settings.novel, form.kind.value));
@@ -310,6 +314,7 @@ class Theater {
             }
             this.paint();
             if (this.drawer === 'history') this.renderHistory(this.historyPage);
+            if (this.drawer === 'direction') this.renderDirection();
             if (changed && this.drawer === 'library') this.renderLibrary();
         } else {
             if (this.awaiting && Date.now() > this.awaiting.deadline) {
@@ -337,7 +342,55 @@ class Theater {
         return profile;
     }
 
-    async directReply({ floor = this.frame()?.message, manual = false } = {}) {
+    currentDirectionFloor() {
+        const current = this.frame();
+        if (current?.sourceRole === 'actor') return current.message;
+        const latest = this.frames.findLast(frame => frame.sourceRole === 'actor');
+        return latest?.message ?? current?.message ?? null;
+    }
+
+    directionJobKeyFor(floor = this.currentDirectionFloor()) {
+        if (floor == null) return null;
+        const segments = replySegments(this.frames, floor);
+        if (!segments.length) return null;
+        return segments[0].id.replace(/:\d+$/, '');
+    }
+
+    async discardDirectionJob(jobKey) {
+        if (!jobKey || this.demo || !this.session()) return false;
+        return this.mutateRoom(room => {
+            if (room.direction && Object.hasOwn(room.direction, jobKey)) {
+                delete room.direction[jobKey];
+            }
+        });
+    }
+
+    async cancelDirection({ floor = this.currentDirectionFloor() } = {}) {
+        if (this.directionRequest) {
+            const activeKey = this.activeDirectionJobKey || this.directionJobKeyFor(floor);
+            if (activeKey) this.discardedJobs.add(activeKey);
+            this.directionRequest.abort();
+            return;
+        }
+        const session = this.session();
+        if (this.demo || !session) {
+            this.announce('演示模式或未打开聊天时无需取消编排。');
+            return;
+        }
+        const jobKey = this.directionJobKeyFor(floor);
+        if (!jobKey || !session.room?.direction?.[jobKey]) {
+            this.announce('当前回复还没有已保存的编排记录。');
+            if (this.drawer === 'direction') this.renderDirection();
+            return;
+        }
+        const discarded = await this.discardDirectionJob(jobKey);
+        if (discarded) {
+            this.announce('已取消并丢弃当前编排。再次点击「编排当前回复」将重新调用副 API。');
+        }
+        if (this.drawer === 'direction') this.renderDirection();
+    }
+
+    async directReply({ floor = this.currentDirectionFloor(), manual = false } = {}) {
         if (this.demo || this.directionRequest || this.imageRequest || this.host.busy) {
             if (manual) this.announce('请打开正在游玩的酒馆聊天，并等待当前任务结束。');
             return;
@@ -356,9 +409,13 @@ class Theater {
         catch (error) { this.announce(error.message); return; }
         const controller = new AbortController();
         const { signal } = controller;
+        this.discardedJobs.delete(jobKey);
+        this.activeDirectionJobKey = jobKey;
         this.directionRequest = controller;
+        if (this.drawer === 'direction') this.renderDirection();
         const complete = (...args) => this.host.complete(profile, ...args);
         const commit = async job => {
+            if (this.discardedJobs.has(jobKey)) throw new DOMException('Aborted', 'AbortError');
             signal.throwIfAborted();
             if (this.session()?.key !== session.key) throw new Error('聊天已切换，已结束本次编排。');
             const saved = await this.mutateRoom(room => {
@@ -383,11 +440,12 @@ class Theater {
                 await commit(job);
                 if (!plan.length) { this.announce(effects ? '已应用本回复的演出特效，无需重绘素材。' : '本回复没有需要更新的立绘、场景或 CG。'); return; }
             } else if (job.complete) {
-                if (manual) this.announce('本回复已编排完成。');
+                if (manual) this.announce('本回复已编排完成。如需重新编排，请先点击「取消当前编排」。');
                 return;
             }
             const memory = bookAt(floor, settings.useBook);
             for (const [i, item] of job.plan.entries()) {
+                if (this.discardedJobs.has(jobKey)) throw new DOMException('Aborted', 'AbortError');
                 signal.throwIfAborted();
                 if (job.done[item.id]) continue;
                 if (item.kind === 'sprite' && isViewerName(item.visual.actor, viewer)) {
@@ -441,10 +499,20 @@ class Theater {
             this.announce(reused ? `已应用 ${applied} 项演出素材，其中 ${reused} 项复用已有图片。`
                 : applied ? `已应用 ${applied} 项演出素材。` : '本回复没有需要更新的立绘、场景或 CG。');
         } catch (error) {
-            this.announce(signal.aborted ? '已取消编排，已保存的素材可继续使用。' : error.message || '编排失败。');
+            if (!this.discardedJobs.has(jobKey)) {
+                this.announce(signal.aborted ? '已暂停编排。' : error.message || '编排失败。');
+            }
         } finally {
+            const wasDiscarded = this.discardedJobs.has(jobKey);
             this.directionRequest = null;
+            this.activeDirectionJobKey = null;
+            if (wasDiscarded) {
+                this.discardedJobs.delete(jobKey);
+                await this.discardDirectionJob(jobKey);
+                this.announce('已取消并丢弃当前编排。再次点击「编排当前回复」将重新调用副 API。');
+            }
             this.paint();
+            if (this.drawer === 'direction') this.renderDirection();
         }
     }
 
@@ -701,6 +769,7 @@ class Theater {
         this.hiddenCg = null;
         try { if (this.frame()) localStorage.setItem(`lantern-vn:${this.keyId}`, this.frame().id); } catch {}
         this.paint();
+        if (this.drawer === 'direction') this.renderDirection();
     }
 
     setUiHidden(value) {
@@ -862,12 +931,172 @@ class Theater {
             this.setSkip(false);
             this.ui.drawerTitle.textContent = paneTitles[name];
             if (name === 'history') this.renderHistory();
+            if (name === 'direction') this.renderDirection();
             if (name === 'library') this.renderLibrary();
             if (name === 'studio') this.syncForm();
             if (name === 'settings') showSettings(this.ui.settingsPane, this, this.settingsTab);
             if (previous !== name) this.ui.drawer.querySelector('[data-action="drawerClose"]').focus();
         } else if (previous) this.drawerReturn?.focus();
         this.queueAuto();
+    }
+
+
+    renderDirection() {
+        const pane = this.ui.directionPane;
+        const session = this.session();
+        const floor = this.currentDirectionFloor();
+        const segments = floor != null ? replySegments(this.frames, floor) : [];
+        const jobKey = segments.length ? segments[0].id.replace(/:\d+$/, '') : null;
+        const job = jobKey ? session?.room?.direction?.[jobKey] : null;
+        const isRunning = Boolean(this.directionRequest && (!this.activeDirectionJobKey || this.activeDirectionJobKey === jobKey));
+        const activeFrameId = this.frame()?.id;
+        const assets = this.library();
+        const enabledRegex = (this.settings.regex || []).filter(rule => rule.enabled && rule.pattern).length;
+
+        const bar = element('div', 'lv-direction-actions');
+        const runBtn = button(isRunning ? '正在编排中…' : '编排当前回复', () => void this.directReply({ floor, manual: true }));
+        runBtn.className = 'lv-primary';
+        runBtn.disabled = this.demo || !session || !segments.length || Boolean(this.directionRequest || this.imageRequest || this.host.busy);
+        const cancelBtn = button('取消当前编排', () => void this.cancelDirection({ floor }));
+        cancelBtn.disabled = this.demo || !session || (!this.directionRequest && !job);
+        bar.append(runBtn, cancelBtn);
+
+        if (!session || !segments.length) {
+            pane.replaceChildren(bar, element('p', 'lv-empty', this.demo ? '演示模式内置固定剧本，切回真实聊天后可查看正则正文与副 API 编排结果。' : '当前聊天还没有可编排的角色回复。'));
+            return;
+        }
+
+        const plan = job?.plan || [];
+        const spriteCount = plan.filter(item => item.kind === 'sprite').length;
+        const bgCount = plan.filter(item => item.kind === 'background').length;
+        const cgCount = plan.filter(item => item.kind === 'cg').length;
+        const fxCount = job?.effects ? Object.keys(job.effects).length : 0;
+
+        const head = element('div', 'lv-direction-head');
+        const floorSpeaker = segments.find(seg => seg.speaker)?.speaker || session.actor || '角色回复';
+        head.append(
+            element('strong', '', `第 ${floor + 1} 楼 · ${floorSpeaker}（共 ${segments.length} 段）`),
+            element('p', 'lv-dir-meta', this.regexError
+                ? `正则处理出错：${this.regexError.message}`
+                : enabledRegex > 0
+                    ? `正则处理：已启用 ${enabledRegex} 条规则，下方显示清理后传给剧场与副 API 的正文。`
+                    : '正则处理：未启用规则，下方显示原始分段正文。'),
+            element('p', 'lv-dir-meta', isRunning
+                ? '编排状态：正在调用副 API / NovelAI 编排中…'
+                : !job
+                    ? '编排状态：尚未编排（点击「编排当前回复」调用副 API 生成）。'
+                    : job.complete
+                        ? `编排状态：已完成 · 立绘 ${spriteCount} · 场景 ${bgCount} · CG ${cgCount}${fxCount ? ` · 特效 ${fxCount}` : ''}`
+                        : `编排状态：未完成（已完成 ${Object.keys(job.done || {}).length}/${plan.length}）· 可继续编排或取消后重新生成。`),
+        );
+
+        const describeCue = item => {
+            const v = item.visual || {};
+            const parts = [];
+            if (item.kind === 'sprite') {
+                if (v.actor) parts.push(`角色：${v.actor}`);
+                if (v.canonTag) parts.push(`同人：${v.canonTag}`);
+                if (v.expression) parts.push(`表情：${v.expression}`);
+                if (v.action) parts.push(`动作：${v.action}`);
+                if (v.outfit) parts.push(`服装：${v.outfit}`);
+                if (v.appearance) parts.push(`外观：${v.appearance}`);
+            } else if (item.kind === 'background') {
+                if (v.location) parts.push(`地点：${v.location}`);
+                if (v.lighting) parts.push(`光照：${v.lighting}`);
+                if (v.mood) parts.push(`氛围：${v.mood}`);
+                if (v.layout) parts.push(`构图：${v.layout}`);
+            } else {
+                if (v.moment) parts.push(`瞬间：${v.moment}`);
+                if (v.characters) parts.push(`角色：${v.characters}`);
+                if (v.setting) parts.push(`场景：${v.setting}`);
+                if (v.mood) parts.push(`氛围：${v.mood}`);
+            }
+            return parts.join(' ｜ ') || '（无详细视觉描述）';
+        };
+
+        const cueStatus = item => {
+            if (job?.skipped?.includes(item.id)) return { text: '已跳过（第一人称玩家）', state: 'skipped' };
+            if (job?.done?.[item.id] && job?.reused?.includes(item.id)) return { text: '已复用素材', state: 'reused' };
+            if (job?.done?.[item.id]) return { text: '已生成并应用', state: 'done' };
+            if (job?.tags?.[item.id]) return { text: '已出标签，待生图', state: 'tagged' };
+            return { text: '待生成', state: 'pending' };
+        };
+
+        const list = element('div', 'lv-dir-list');
+        for (const [index, segment] of segments.entries()) {
+            const card = element('article', 'lv-dir-segment');
+            const isCurrent = Boolean(activeFrameId && segment.frames.includes(activeFrameId));
+            card.dataset.current = String(isCurrent);
+            const items = plan.filter(item => item.frame === segment.id);
+            const effect = job?.effects?.[segment.id];
+            if (items.length || effect) card.dataset.triggered = 'true';
+
+            const segHead = element('div', 'lv-dir-seg-head');
+            const roleText = segment.speaker || (segment.role === 'inner' ? '内心话' : '旁白');
+            const title = element('strong', '', `段落 #${index + 1} · ${roleText}${isCurrent ? '（当前）' : ''}`);
+            const jumpBtn = button('跳到此段', () => {
+                const target = this.frames.findIndex(frame => frame.id === segment.id);
+                if (target >= 0) {
+                    this.jump(target);
+                    this.openPane(null);
+                }
+            });
+            segHead.append(title, jumpBtn);
+
+            const textNode = element('div', 'lv-dir-text', segment.text);
+            const cues = element('div', 'lv-dir-cues');
+
+            if (!items.length && !effect) {
+                cues.append(element('span', 'lv-dir-none', job ? '本段未触发立绘、场景或 CG 生成' : '尚未编排'));
+            } else {
+                for (const item of items) {
+                    const row = element('div', 'lv-dir-cue');
+                    const top = element('div', 'lv-dir-cue-top');
+                    const badge = element('span', 'lv-dir-badge', KINDS[item.kind] || item.kind);
+                    badge.dataset.kind = item.kind;
+                    const status = cueStatus(item);
+                    const stateNode = element('span', 'lv-dir-status', status.text);
+                    stateNode.dataset.state = status.state;
+                    top.append(badge, stateNode);
+                    const assetId = job?.done?.[item.id];
+                    const linked = assetId ? assets.find(asset => asset.id === assetId) : null;
+                    if (linked) top.append(element('span', 'lv-dir-asset', `素材：${linked.label}`));
+                    row.append(top, element('p', 'lv-dir-desc', describeCue(item)));
+                    const tag = job?.tags?.[item.id];
+                    if (tag) {
+                        const details = element('details', 'lv-dir-tags');
+                        details.append(element('summary', '', `查看生图提示词${tag.seed != null ? `（Seed ${tag.seed}）` : ''}`));
+                        details.append(
+                            element('pre', '', `Positive:
+${tag.positive || ''}`),
+                            element('pre', '', `Negative:
+${tag.negative || ''}`),
+                        );
+                        row.append(details);
+                    }
+                    cues.append(row);
+                }
+                if (effect) {
+                    const fxRow = element('div', 'lv-dir-cue');
+                    const fxTop = element('div', 'lv-dir-cue-top');
+                    const fxBadge = element('span', 'lv-dir-badge', '演出特效');
+                    fxBadge.dataset.kind = 'fx';
+                    fxTop.append(fxBadge);
+                    const fxParts = [];
+                    if (effect.fx) fxParts.push(`画面：${effect.fx}`);
+                    if (effect.weather) fxParts.push(`天气：${effect.weather}`);
+                    if (effect.motion) fxParts.push(`动作：${effect.motion.type}${effect.motion.actor ? `(${effect.motion.actor})` : ''}`);
+                    if (effect.emote) fxParts.push(`情绪：${effect.emote.type}${effect.emote.actor ? `(${effect.emote.actor})` : ''}`);
+                    fxRow.append(fxTop, element('p', 'lv-dir-desc', fxParts.join(' ｜ ')));
+                    cues.append(fxRow);
+                }
+            }
+
+            card.append(segHead, textNode, cues);
+            list.append(card);
+        }
+
+        pane.replaceChildren(bar, head, list);
     }
 
     renderHistory(page = Math.floor(this.cursor / 100)) {
@@ -999,6 +1228,7 @@ class Theater {
         } finally {
             this.changeInProgress = false;
             if (this.drawer === 'library') this.renderLibrary();
+            if (this.drawer === 'direction') this.renderDirection();
         }
     }
 

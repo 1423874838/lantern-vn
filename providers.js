@@ -2,16 +2,29 @@ import { apiEndpoint, readKey } from './preferences.js';
 
 const NOVEL_URL = 'https://image.novelai.net/ai/generate-image';
 export function isV5(model) { return /^nai-diffusion-5-(?:full|curated)$/.test(model); }
+export function isV4(model) { return /^nai-diffusion-4(?:-5)?-(?:full|curated)$/.test(model); }
 
 async function proxyRequest(context, target, key, body, signal, request) {
-    const route = globalThis.__TAURITAVERN__ ? `/proxy/${encodeURIComponent(target)}` : target;
-    const packet = {
+    const useProxy = Boolean(globalThis.__TAURITAVERN__ || globalThis.__TAURI_RUNNING__ || globalThis.__TAURI_INTERNALS__);
+    const send = (url, viaProxy) => request(url, {
         method: 'POST',
-        headers: { ...(route.startsWith('/') ? context.getRequestHeaders() : {}), 'Content-Type': 'application/json', ...(key ? { Authorization: `Bearer ${key}` } : {}) },
-        body: JSON.stringify(body), signal: AbortSignal.any([AbortSignal.timeout(120000), ...signal ? [signal] : []]),
-        credentials: route.startsWith('/') ? 'same-origin' : 'omit',
-    };
-    return request(route, packet);
+        headers: {
+            ...(viaProxy ? context?.getRequestHeaders?.() : {}),
+            'Content-Type': 'application/json',
+            ...(key ? { Authorization: `Bearer ${key}` } : {}),
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.any([AbortSignal.timeout(120000), ...signal ? [signal] : []]),
+        credentials: viaProxy ? 'same-origin' : 'omit',
+    });
+
+    if (useProxy) {
+        const proxied = await send(`/proxy/${encodeURIComponent(target)}`, true);
+        if (proxied.status !== 404) return proxied;
+        // Older TauriTavern builds without /proxy/* return 404; fall back to direct fetch.
+        return send(target, false);
+    }
+    return send(target, false);
 }
 
 export async function sideCompletion(context, profile, system, data, signal, options = {}) {
@@ -90,26 +103,59 @@ export async function novelPng(response) {
     throw new Error('NovelAI 图包中没有可读取的 PNG。');
 }
 
-export function v5Packet(body) {
+export function novelPacket(body) {
     const { prompt, negative_prompt, model, sampler, scheduler, steps, scale, width, height, seed, transparent } = body;
     const caption = value => ({ caption: { base_caption: value, char_captions: [] }, use_coords: false, use_order: true });
-    const transparency = transparent ? { straight_alpha: true, tag_hint_transparent_background: true } : {};
+    const negCaption = value => ({ caption: { base_caption: value, char_captions: [] }, legacy_uc: false });
+    if (isV5(model)) {
+        const transparency = transparent ? { straight_alpha: true, tag_hint_transparent_background: true } : {};
+        return {
+            input: prompt, model, action: 'generate',
+            parameters: {
+                params_version: 4, width, height, scale, sampler, steps, seed, n_samples: 1, noise_schedule: 'karras',
+                ucPreset: 0, qualityToggle: false, negative_prompt,
+                v4_prompt: caption(prompt), v4_negative_prompt: negCaption(negative_prompt),
+                ...transparency,
+            },
+        };
+    }
+    if (isV4(model)) {
+        return {
+            input: prompt, model, action: 'generate',
+            parameters: {
+                params_version: 3, width, height, scale, sampler, steps, seed, n_samples: 1, noise_schedule: scheduler,
+                ucPreset: 0, qualityToggle: false, cfg_rescale: 0, dynamic_thresholding: false, controlnet_strength: 1,
+                legacy: false, legacy_v3_extend: false, use_coords: false, legacy_uc: false, characterPrompts: [],
+                negative_prompt, v4_prompt: caption(prompt), v4_negative_prompt: negCaption(negative_prompt),
+            },
+        };
+    }
     return {
         input: prompt, model, action: 'generate',
         parameters: {
-            params_version: 4, width, height, scale, sampler, steps, seed, n_samples: 1, noise_schedule: scheduler,
-            ucPreset: 0, qualityToggle: false, negative_prompt, v4_prompt: caption(prompt), v4_negative_prompt: caption(negative_prompt),
-            ...transparency,
+            params_version: 1, width, height, scale, sampler, steps, seed, n_samples: 1, noise_schedule: scheduler,
+            ucPreset: 0, qualityToggle: false, sm: false, sm_dyn: false, negative_prompt,
         },
     };
 }
 
-export async function generateV5(context, body, signal, request = fetch, key = readKey('novelai')) {
-    if (!key) throw new Error('V5 原生生图请先在「设置 → NovelAI」填写本机 NovelAI Key。');
-    const response = await proxyRequest(context, NOVEL_URL, key, v5Packet(body), signal, request);
-    if (!response.ok) throw new Error(`NovelAI V5 请求失败（HTTP ${response.status}）。请检查密钥、订阅、参数及宿主授权。`);
+export function v5Packet(body) { return novelPacket(body); }
+
+export async function generateNovelDirect(context, body, signal, request = fetch, key = readKey('novelai')) {
+    if (!key) throw new Error('请先在「设置 → NovelAI」填写本机 NovelAI Key。');
+    const response = await proxyRequest(context, NOVEL_URL, key, novelPacket(body), signal, request);
+    if (!response.ok) {
+        if ([401, 403].includes(response.status)) throw new Error('NovelAI 鉴权失败（HTTP 401/403）。请检查「设置 → NovelAI」中的 NovelAI Key 与订阅权限。');
+        if (response.status === 402) throw new Error('NovelAI 余额或订阅不足（HTTP 402），请检查账户 Anlas。');
+        if (response.status === 429) throw new Error('NovelAI 请求过于频繁（HTTP 429），请稍后重试。');
+        throw new Error(`NovelAI 生图请求失败（HTTP ${response.status}）。请检查密钥、模型参数、网络代理及宿主授权。`);
+    }
     const png = await novelPng(response);
     let binary = '';
     for (let i = 0; i < png.length; i += 8192) binary += String.fromCharCode(...png.subarray(i, i + 8192));
     return `data:image/png;base64,${btoa(binary)}`;
+}
+
+export async function generateV5(context, body, signal, request = fetch, key = readKey('novelai')) {
+    return generateNovelDirect(context, body, signal, request, key);
 }
