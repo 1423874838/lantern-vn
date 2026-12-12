@@ -1,5 +1,5 @@
 import { KINDS, MODELS } from './story.js';
-import { apiEndpoint, BACKGROUND_PARAMS, composeBatchTagPrompt, composeDecisionPrompt, composeTagPrompt, DEFAULT_TEMPLATES, DIRECTOR_GUIDE, filterText, modelForKind, readKey, remembersKey, SAMPLERS, saveKey, SCHEDULES, STORY_RULES, TAG_WRITING_GUIDE, TYPEWRITER_SPEEDS, validateRegex } from './preferences.js';
+import { apiEndpoint, BACKGROUND_PARAMS, composeBatchTagPrompt, composeDecisionPrompt, composeTagPrompt, DEFAULT_TEMPLATES, DIRECTOR_GUIDE, filterText, readKey, remembersKey, SAMPLERS, saveKey, SCHEDULES, STORY_RULES, TAG_WRITING_GUIDE, TYPEWRITER_SPEEDS, validateRegex } from './preferences.js';
 import { isV5 } from './providers.js';
 
 const sections = { general: '演出', regex: '正则', novel: 'NovelAI', api: '副 API', templates: '生图提示词' };
@@ -488,7 +488,7 @@ export function showSettings(container, theater, selected = 'general') {
         const common = add('副 API · 三类生图共用写法', 'textarea', prefs.tagGuide, { rows: 6, required: true, maxLength: 10000 });
         const prompts = Object.fromEntries(Object.entries(KINDS).map(([kind, label]) => [kind, add(`${label}提示词`, 'textarea', prefs.templates[kind], { rows: 7, required: true, maxLength: 10000 })]));
         help('插件逐人比较相邻段落的「角色空间状态」和「状态与衣着」。首次出现状态或任一项改变时触发立绘差分，跳过玩家。编排指导词只负责背景、CG 和舞台演出。需要新图时，一次生成全部 Tag。批量预览展示三类模板，实际只发送本次用到的模板。');
-        help('生图 Tag 只描述画面内容。下方预览会按已保存的 NovelAI 模型加入写法和限制。自定义模板也遵守相同限制。');
+        help('沿用 1.13 版生图模板。单图和批量请求统一禁止生成负面提示词、正面质量词和画风 Tag。完整限制可在下方预览，自定义模板同样适用。');
         const preview = node('details');
         preview.className = 'lv-advanced lv-prompt-preview';
         preview.append(node('summary', '预览发给副 API 的系统提示词'));
@@ -506,10 +506,9 @@ export function showSettings(container, theater, selected = 'general') {
             if (target.value === 'decision') {
                 output.value = composeDecisionPrompt(decision.value.trim() || DIRECTOR_GUIDE);
             } else if (target.value === 'batch') {
-                const kinds = Object.keys(prompts);
-                output.value = composeBatchTagPrompt(readTemplates(), guide, kinds, kinds.map(kind => modelForKind(prefs.novel, kind)));
+                output.value = composeBatchTagPrompt(readTemplates(), guide);
             } else {
-                output.value = composeTagPrompt(readTemplates()[target.value], guide, target.value, modelForKind(prefs.novel, target.value));
+                output.value = composeTagPrompt(readTemplates()[target.value], guide, target.value);
             }
         };
         const readTemplates = () => Object.fromEntries(Object.entries(prompts).map(([kind, field]) => [kind, field.value.trim() || DEFAULT_TEMPLATES[kind]]));

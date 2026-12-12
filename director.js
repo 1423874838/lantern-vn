@@ -440,7 +440,7 @@ export async function makeBatchTags(completion, requests, signal, {
             camera: item.kind === 'cg' ? (item.visual.nsfwActive ? 'third-person-allowed' : 'first-person') : undefined,
         };
     });
-    const raw = await completion(composeBatchTagPrompt(templates, guide, kinds, tasks.map(task => task.targetModel)), {
+    const raw = await completion(composeBatchTagPrompt(templates, guide, kinds), {
         viewer: { name: viewer }, visualMemory: memory, worldInfo: worldInfo || undefined,
         cardHints: kinds.some(kind => kind !== 'background') ? cardHints.slice(0, 8) : undefined,
         fanworkRoster: roster.size ? [...roster] : undefined, priorSprites: priorIds.size ? priorSprites : undefined,
@@ -463,7 +463,7 @@ export async function makeTags(completion, template, item, segment, memory, sign
     const fanworkMatch = item.kind === 'sprite' ? matchFanwork(item.visual?.actor, fanworkRoster) : null;
     const nsfwCg = item.kind === 'cg' && Boolean(item.visual?.nsfwActive);
     const targetModel = model || modelForKind(null, item.kind);
-    const raw = await completion(composeTagPrompt(template, guide, item.kind, targetModel), {
+    const raw = await completion(composeTagPrompt(template, guide, item.kind), {
         kind: item.kind,
         targetModel,
         acceptedChange: tagVisual(item.visual),

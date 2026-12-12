@@ -1,5 +1,4 @@
-import { DEFAULT_TEMPLATES, TAG_WRITING_GUIDE, tagRulesFor } from './tag-writing.js';
-export { DEFAULT_TEMPLATES, TAG_WRITING_GUIDE };
+import { TAG_CONTENT_RULE } from './tag-writing.js';
 
 export const IMAGE_SIZES = { sprite: [832, 1216], background: [1344, 768], cg: [1216, 832] };
 export const SAMPLERS = {
@@ -454,6 +453,51 @@ const version112TagGuide = `【ST-BaiBai-Image 插画模式 · NovelAI V5 / V4.5
 
 const version113TagGuide = version112TagGuide.replace('在 negative 排除原设默认服', '只写当前可见的服饰');
 
+// Only for exact-match upgrades. Keep customized 1.14 prompts intact.
+const version114TagGuide = `【把当前段落写成一幅可见的画面】
+先锁定 acceptedChange 和镜头内的主体，再查正文与状态表。spatialState 决定动作、位置和朝向，appearanceState 决定当前神态、服装和配饰。以本段明确变化为准。角色卡、柏宝书、世界书与 priorSprite 只补齐缺失的稳定特征。不要照抄历史提示词。
+一个人一组特征。同人身份采用 fanworkMatch 或 fanworkRoster 中核实过的角色与作品标签，保留括号。defaultOutfitExclude 只用于辨别已经换掉的原设服装，不得复制该清单。原创人物用稳定外貌识别。换装只写眼下所穿的衣服。遮住或超出画幅的细节省略。闭眼时省去瞳色。
+取一个正在发生的瞬间。把情绪落到表情、视线和姿态，把气氛落到时间、光源和物体上。只写有依据且彼此一致的细节。示例仅说明写法，禁止照搬示例中的人物、道具和场景。对白、心理活动、角色名标签和舞台特效指令都不画成文字。`;
+
+const version114Templates = {
+    sprite: `【立绘 · 单人的当前差分】
+只画 acceptedChange.actor，排除玩家和其他在场人物。根据动作选定一个能容纳头部与关键手势的景别。延续同一角色已有的视角、取景、身材比例与辨识特征，只替换本次发生变化的部分。
+先列实际人数、solo 和身份，再写发色发型、眼睛、标志性饰物。服饰从上到下逐件绑定颜色、材质、部件与穿着状态。接着写朝向、姿势、手中物件、表情和一个明确的视线方向。物件须与动作相符。
+保持人物居中，背景交给插件处理。立绘只需要人物及随身物品，省略场景地标、其他角色和对话界面。
+示例片段
+1girl, solo, short black hair, green eyes, silver hairclip, blue knit cardigan, holding umbrella, smile, looking at viewer, upper body, centered`,
+    background: `【场景 · 可复用的无人空镜】
+从 acceptedChange.location、layout、lighting 还原场所。以 scenery 和具体地点开头，选定室内或室外、一个机位和一个景别。构图留出中间站位与下方对话框空间。
+选少数有辨识度的近景边界、中景设施与远处地标，按空间顺序写出材质、位置与透视。再次进入同一场所时保留门窗方位和固定家具。只更新正文确有变化的陈设、时间、天气和光照。交代光从哪里来、落在什么表面，避免互相矛盾的光源和凭空增加的天气痕迹。
+只列环境和静物。人物、身体、人物剪影、对白及立绘提示均与空镜无关。
+示例片段
+scenery, empty train station, outdoors, wide shot, eye level, tiled platform, wooden bench, railway tracks, distant hills, late afternoon, long shadows`,
+    cg: `【剧情 CG · 一次互动的一瞬间】
+根据 acceptedChange.moment 和 camera 选一个关键动作发生的瞬间，用一个景别和一个机位同时容纳动作双方及接触点。常规第一人称镜头中，玩家视线就是镜头，只有剧情确实需要时才写自然伸入前景的手，人数只数画面中可见的人物。
+先交代人数与关键道具，再按画面从左到右分别绑定身份、外貌、当前可见衣物、动作、表情和视线。通过发色、服饰或左右位置区分多人。说明谁把什么递给谁、谁在看谁、前后遮挡及支撑关系，避免动作与物品归属混淆。
+沿用本段场景地标、时间和光向，写完整环境。画面只表现这一刻，不拼接先后动作。保留实景背景。
+示例片段
+1girl, pov, train ticket, short black hair, blue cardigan, reaching out, looking at viewer, smile, upper body, station platform, afternoon sunlight`,
+};
+
+// Keep the 1.13 tag order, vocabulary, shot rules and state references.
+// Remove instructions that would duplicate the user's fixed prompts.
+export const TAG_WRITING_GUIDE = version113TagGuide;
+export const DEFAULT_TEMPLATES = {
+    sprite: version113Templates.sprite
+        .replace('（visual novel character sprite）', '')
+        .replace('透明底与收尾：transparent background, has alpha, clean lineart, anime coloring', '透明底：transparent background, has alpha'),
+    background: version113Templates.background
+        .replace('高精细度、无人空镜', '无人空镜')
+        .replace('no humans, scenery, location, detailed background, wide shot, eye-level, visual novel background, clean composition', 'scenery, location, wide shot, eye-level，结合具体场所写出空镜，如 empty classroom')
+        .replace('ambient occlusion, ', '')
+        .replace(/5\. 美术质感收尾：.+$/, '5. 补足纵深。用近景、中景、远景的实际物体表现 depth of space。'),
+    cg: version113Templates.cg
+        .replace('电影级、高完成度、无文字、完整不透明场景', '完整不透明场景')
+        .replace('detailed background, ', '')
+        .replace(', cinematic lighting', ''),
+};
+
 export const DECISION_FORMAT = `【整条输出】
 仅返回一个 JSON 对象。示例 {"segments":[{"id":"s1","present":{"林汐":"在{{user}}视线内","小乔":"不在{{user}}视线内"}},{"id":"s2","present":{},"transition":true}]}。
 每段必须给出 present（在场角色）完整快照，逐人填写“在{{user}}视线内”或“不在{{user}}视线内”。排除玩家本人。站到身后或被遮挡仍在场，写“不在{{user}}视线内”。离开当前场景就删掉该角色。无人时写 {}。沿用状态表全名。不能仅根据发言者、旁白或沉默推断离场。该规则优先于旧的 exit 指令。
@@ -476,11 +520,11 @@ export function composeDecisionPrompt(guide = DIRECTOR_GUIDE) {
         '只返回包含 segments 数组的 JSON 对象，按输入顺序逐个复制 id，每个 id 恰好一次。无变化也须写 id 与 present。省略未变化的素材类别，完整描述有变化的素材，延续 CG 须明确写 hold。不要回抄正文、状态表或已有画面。',
     ].join('\n\n');
 }
-export function composeTagPrompt(template, guide = TAG_WRITING_GUIDE, kind, model = modelForKind(null, kind)) {
-    return [template || DEFAULT_TEMPLATES[kind], guide, kind === 'cg' ? CG_VIEWPOINT : '', tagRulesFor([model]), TAG_FORMAT].filter(Boolean).join('\n\n');
+export function composeTagPrompt(template, guide = TAG_WRITING_GUIDE, kind) {
+    return [template || DEFAULT_TEMPLATES[kind], guide, kind === 'cg' ? CG_VIEWPOINT : '', TAG_CONTENT_RULE, TAG_FORMAT].filter(Boolean).join('\n\n');
 }
 
-export function composeBatchTagPrompt(templates = DEFAULT_TEMPLATES, guide = TAG_WRITING_GUIDE, kinds = Object.keys(templates), models = kinds.map(kind => modelForKind(null, kind))) {
+export function composeBatchTagPrompt(templates = DEFAULT_TEMPLATES, guide = TAG_WRITING_GUIDE, kinds = Object.keys(templates)) {
     const included = ['sprite', 'background', 'cg'].filter(kind => kinds.includes(kind));
     return [
         '一次为 tasks 中的每个任务分别写一张图的英文标签。编排已完成，禁止重新判定、增删任务或把多张图合为一张。',
@@ -489,7 +533,7 @@ export function composeBatchTagPrompt(templates = DEFAULT_TEMPLATES, guide = TAG
         guide,
         ...included.map(kind => '【仅适用于 ' + kind + ' 的单图规范】\n' + (templates[kind] || DEFAULT_TEMPLATES[kind])),
         included.includes('cg') ? CG_VIEWPOINT : '',
-        tagRulesFor(models),
+        TAG_CONTENT_RULE,
         '【整批输出格式】模板中的单张图要求逐项执行。只返回一个 JSON 对象，例如 {"tags":[{"id":"t1","positive":"英文标签"}]}。每项原样复制 tasks 中的任务 id，不能使用段落 id。每个任务必须且只能出现一次，即使只有一项也使用 tags 数组。只写 id 和非空字符串 positive。不输出正文、分析、代码围栏或额外字段。',
     ].filter(Boolean).join('\n\n');
 }
@@ -536,7 +580,8 @@ export function normalizePreferences(input) {
     const data = input || {};
     const templates = Object.fromEntries(Object.entries(defaults.templates).map(([kind, value]) => {
         const saved = data.templates?.[kind];
-        const obsolete = saved === version113Templates[kind] || saved === version112Templates[kind] || saved === legacyTemplates[kind]
+        const obsolete = saved === version114Templates[kind] || saved === version113Templates[kind]
+            || saved === version112Templates[kind] || saved === legacyTemplates[kind]
             || saved === version13Templates[kind]
             || saved === version14Templates[kind]
             || saved === version151Templates[kind]
@@ -552,7 +597,7 @@ export function normalizePreferences(input) {
         ? savedDirector : defaults.directorGuide;
     const savedTag = data.tagGuide;
     const tagGuide = typeof savedTag === 'string' && savedTag.trim()
-        && savedTag !== version113TagGuide && savedTag !== version112TagGuide && savedTag !== version13TagGuide && savedTag !== version14TagGuide && savedTag !== version151TagGuide && savedTag !== version160TagGuide
+        && savedTag !== version114TagGuide && savedTag !== version112TagGuide && savedTag !== version13TagGuide && savedTag !== version14TagGuide && savedTag !== version151TagGuide && savedTag !== version160TagGuide
         ? savedTag : defaults.tagGuide;
     const savedNovel = data.novel || {};
     // Preserve existing shared values once. Subsequent edits to either profile are independent.

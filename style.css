@@ -1126,8 +1126,9 @@
     white-space: normal;
     border-radius: 10px;
     border: 1px solid #ffffff40;
-    background: #12121de8;
+    background: rgb(18 18 29 / 60%);
     color: #fff9ef;
+    text-shadow: 0 1px 3px #080713d9;
     font: 500 clamp(16px, 1.45vw, 19px)/1.6 var(--lv-serif);
     box-shadow: 0 6px 16px #07060d40;
     transition: border-color 160ms, background-color 160ms;
@@ -1147,9 +1148,9 @@
     color: var(--lv-gold);
 }
 @media (hover: hover) {
-    .lv-root .lv-choice-btn:hover { border-color: var(--lv-gold); background-color: #24212df5; }
+    .lv-root .lv-choice-btn:hover { border-color: var(--lv-gold); background-color: rgb(36 33 45 / 68%); }
 }
-.lv-root .lv-choice-btn[data-selected="true"] { border-color: var(--lv-gold); background-color: #342b2bfa; box-shadow: inset 3px 0 var(--lv-gold); }
+.lv-root .lv-choice-btn[data-selected="true"] { border-color: var(--lv-gold); background-color: rgb(52 43 43 / 74%); box-shadow: inset 3px 0 var(--lv-gold); }
 .lv-choice-badge {
     flex: none;
     padding-right: 14px;
