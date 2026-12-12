@@ -1,6 +1,7 @@
 import { artworkFor, buildImageRequest, buildStory, filterStory, isViewerName, KINDS, MODELS, normalizeLabel, SIZE } from './story.js';
 import { createHost, demoAssets, demoChat, demoReply, readImage } from './host.js';
 import { actorNamesMatch, bookAt, describeVisual, effectiveCues, makeBatchTags, makeTags, planReply, previousSpriteId, replySegments, reusableAsset, reuseCatalog, stageSprites, studioSprite, VISUAL_FIELDS, visualState } from './director.js';
+import { carryCgAssets, cgReference, variantLabel } from './cg-variants.js';
 import { imageSeed, recordImageSeed } from './image-seed.js';
 import { modelForKind } from './preferences.js';
 import { isV5 } from './providers.js';
@@ -60,6 +61,7 @@ const markup = `
         <div class="lv-cast" data-ui="cast" aria-hidden="true"></div>
         <img class="lv-cg lv-cg-prev" data-ui="cgPrev" alt="" hidden>
         <img class="lv-cg" data-ui="cg" alt="" hidden>
+        <img class="lv-cg lv-cg-alt" data-ui="cgAlt" alt="" hidden>
         <canvas class="lv-particles" data-ui="particles" aria-hidden="true" hidden></canvas>
         <div class="lv-vignette"></div>
         </div>
@@ -236,11 +238,11 @@ class Theater {
             event.preventDefault();
             void this.generate();
         });
-        form.kind.addEventListener('change', () => { this.setStudioModel(); this.syncForm(); });
+        form.kind.addEventListener('change', () => { this.studioCg = null; this.setStudioModel(); this.syncForm(); });
         form.model.addEventListener('change', () => this.syncForm());
         this.ui.cue.addEventListener('change', () => void this.mutateRoom(room => { room.cues = this.ui.cue.checked; }));
         this.ui.file.addEventListener('change', () => void this.importFile(this.ui.file.files[0]));
-        for (const node of [this.ui.background, this.ui.backgroundPrev, this.ui.cg]) {
+        for (const node of [this.ui.background, this.ui.backgroundPrev, this.ui.cg, this.ui.cgAlt]) {
             node.addEventListener('error', () => { node.hidden = true; });
         }
     }
@@ -545,6 +547,7 @@ class Theater {
                 });
                 const effects = plan.effects && Object.keys(plan.effects).length ? plan.effects : undefined;
                 job = { plan: plan.map(item => ({ ...item, assetId: crypto.randomUUID() })), effects, done: {}, reused: [], tags: {}, complete: plan.length === 0 };
+                carryCgAssets(job, session.room.direction);
                 await commit(job);
                 if (!plan.length) { this.announce(effects ? '已应用本回复的演出特效，无需重绘素材。' : '本回复没有需要更新的立绘、场景或 CG。'); return; }
             } else if (job.complete && !drawId) {
@@ -608,7 +611,8 @@ class Theater {
                         if (!segment) throw new Error('正文分段已变化，请保持原来的正则设置后重试。');
                         const priorId = item.kind === 'sprite' ? previousSpriteId(this.frames, item, room) : null;
                         const prior = priorId ? library.find(asset => asset.id === priorId && asset.recipe) : null;
-                        return { item, segment, model: modelForKind(settings.novel, item.kind), prior };
+                        return { item, segment, model: modelForKind(settings.novel, item.kind), prior,
+                            cgReference: cgReference(item, room.direction) };
                     });
                     let tags;
                     try {
@@ -639,10 +643,13 @@ class Theater {
                     const model = modelForKind(settings.novel, kind);
                     const tags = job.tags[item.id];
                     if (!tags?.positive) throw new Error(`第 ${doneImages + 1}/${totalNeeded} 张缺少生图 Tag，请重试。`);
-                    const label = (item.visual.moment || item.visual.location || [item.visual.actor, item.visual.expression || item.visual.action || item.visual.outfit].join(' · ')).slice(0, 64);
+                    const label = item.cgGroup ? [item.visual.position, variantLabel(item.visual)].join(' · ').slice(0, 64)
+                        : (item.visual.moment || item.visual.location || [item.visual.actor, item.visual.expression || item.visual.action || item.visual.outfit].join(' · ')).slice(0, 64);
                     // Resolve immediately before drawing, after any earlier pose in this batch has been saved.
-                    const seed = imageSeed(kind, item.visual, this.host.library());
-                    const recipe = { kind, label, actor: item.visual.actor || '', prompt: tags.positive, seed, model, ...(item.visual.nsfwActive ? { nsfwActive: true } : {}) };
+                    const seed = item.cgGroup?.seed ?? imageSeed(kind, item.visual, this.host.library());
+                    const recipe = { kind, label, actor: item.visual.actor || '', prompt: tags.positive, seed, model,
+                        ...(item.visual.nsfwActive ? { nsfwActive: true } : {}),
+                        ...(item.cgGroup ? { cgGroup: item.cgGroup, variant: item.visual.variant } : {}) };
                     this.setProgress(`NAI 出图中 (${doneImages}/${totalNeeded})`);
                     try {
                         const payload = buildImageRequest(recipe, settings.novel);
@@ -747,7 +754,18 @@ class Theater {
         }
     }
 
-    paintCg(asset) {
+    paintCg(asset, alternate) {
+        const layer = this.ui.cgAlt;
+        if (!alternate?.url) {
+            layer.hidden = true;
+            layer.removeAttribute('src');
+        } else if (layer.getAttribute('src') !== alternate.url) {
+            layer.hidden = true;
+            layer.onload = () => {
+                if (layer.getAttribute('src') === alternate.url) layer.hidden = false;
+            };
+            layer.src = alternate.url;
+        }
         const curr = this.ui.cg;
         const prev = this.ui.cgPrev;
         const nextUrl = asset?.url || '';
@@ -838,7 +856,7 @@ class Theater {
             directed.sprites.set('林汐', 'demo-sprite');
             directed.sprites.set('墨点', this.previewChat[frame.message].cat === 'nap' ? 'demo-nap' : 'demo-cat');
         }
-        const isTransition = Boolean(directed.transition || (!directed.present?.length && this.settings.autoInferEffects && isTransitionNarration(frame)));
+        const isTransition = Boolean(directed.transition || (!directed.stageOnly && !directed.cg && !directed.present?.length && this.settings.autoInferEffects && isTransitionNarration(frame)));
         const art = isTransition ? { sprite: null, background: null, cg: null } : artworkFor(frame, room, assets, directed);
         const availableCg = art.cg;
         if (this.hideCg) art.cg = null;
@@ -852,13 +870,14 @@ class Theater {
         const inferred = this.settings.autoInferEffects ? inferBeatEffects(frame) : {};
         const activeMotion = frameChanged ? (frame?.motion || directed.motion || inferred.motion || null) : null;
         const activeEmote = frameChanged ? (frame?.emote || directed.emote || inferred.emote || null) : null;
-        const activeFx = frame?.fx || directed.fx || inferred.fx || null;
+        const activeFx = directed.cgStill ? directed.fx : frame?.fx || directed.fx || inferred.fx || null;
         const fxKey = JSON.stringify([frame?.id, activeFx, directed.eyeState, this.settings.stageEffects]);
         const animate = this.settings.stageEffects && !this.skipping;
         const peak = activeFx === 'peak' || activeFx === 'rapid-flash';
         this.ui.camera.dataset.peak = String(peak);
-        this.ui.camera.dataset.drift = String(Boolean(animate && art.cg && !peak));
-        this.ui.camera.dataset.rhythm = animate && !peak ? String(frame?.rhythm || directed.rhythm || inferred.rhythm || 0) : '0';
+        const moving = animate && !peak && !directed.cgStill && !directed.stageOnly;
+        this.ui.camera.dataset.drift = String(Boolean(moving && art.cg));
+        this.ui.camera.dataset.rhythm = moving ? String(frame?.rhythm || directed.rhythm || inferred.rhythm || 0) : '0';
         const eye = directed.eyeState;
         this.ui.eyes.dataset.closed = String(Boolean(this.settings.stageEffects && eye?.fx === 'sleep'));
         if (this.lastFxKey !== fxKey) {
@@ -868,10 +887,12 @@ class Theater {
         }
 
         const views = isTransition ? [] : stageSprites(this.frames, this.cursor, room, assets, directed, session?.viewer);
-        this.pageAssets = [...new Map([availableCg, ...views.map(view => view.asset), art.background]
+        const partner = availableCg && availableCg.id === directed.cg && directed.cgAlt
+            ? assets.find(asset => asset.id === directed.cgAlt) : null;
+        this.pageAssets = [...new Map([availableCg, partner, ...views.map(view => view.asset), art.background]
             .filter(Boolean).map(asset => [asset.id, asset])).values()];
         this.paintSprites(views, peak ? null : activeMotion, activeEmote);
-        this.paintCg(art.cg);
+        this.paintCg(art.cg, moving && art.cg ? partner : null);
 
         const screenFilter = frame?.screenFilter || null;
         this.ui.stage.dataset.filter = this.settings.stageEffects && screenFilter ? screenFilter : '';
@@ -1498,7 +1519,8 @@ class Theater {
                 if (v.position) parts.push(`体位/姿势：${v.position}`);
                 if (v.moment) parts.push(`瞬间：${v.moment}`);
                 if (v.location) parts.push(`场景：${v.location}`);
-                if (v.nsfwActive) parts.push('模式：NSFW 全 CG');
+                if (item.cgGroup) parts.push('差分：' + variantLabel(v), '共用 Seed ' + item.cgGroup.seed);
+                else if (v.nsfwActive) parts.push('模式：NSFW 全 CG');
             }
             return parts.join(' ｜ ') || '（无详细视觉描述）';
         };
@@ -1538,6 +1560,7 @@ class Theater {
             const textNode = element('div', 'lv-dir-text', segment.text);
             const cues = element('div', 'lv-dir-cues');
 
+            if (effect?.stageOnly) cues.append(element('span', 'lv-dir-none', '换位过渡 · 显示场景与立绘'));
             if (!items.length && !heldCg && !effect) {
                 cues.append(element('span', 'lv-dir-none', job ? '本段未触发立绘、场景或 CG 生成' : '尚未编排'));
             } else {
@@ -1546,7 +1569,7 @@ class Theater {
                     const holdTop = element('div', 'lv-dir-cue-top');
                     const holdBadge = element('span', 'lv-dir-badge', '延续当前 CG');
                     holdBadge.dataset.kind = 'cg';
-                    holdTop.append(holdBadge, element('span', 'lv-dir-status', heldCg.visual?.nsfwActive ? '体位未变，保持画面' : '延续当前剧情 CG'));
+                    holdTop.append(holdBadge, element('span', 'lv-dir-status', heldCg.cgGroup ? '本段起始差分 · ' + variantLabel(heldCg.visual) : '延续当前剧情 CG'));
                     holdRow.append(holdTop, element('p', 'lv-dir-desc', describeCue(heldCg)));
                     cues.append(holdRow);
                 }
@@ -1584,7 +1607,7 @@ class Theater {
                     const tag = job?.tags?.[item.id];
                     if (tag) {
                         const details = element('details', 'lv-dir-tags');
-                        const seed = linked?.recipe?.actualSeed ?? linked?.recipe?.seed ?? tag.seed;
+                        const seed = linked?.recipe?.actualSeed ?? linked?.recipe?.seed ?? item.cgGroup?.seed ?? tag.seed;
                         details.append(element('summary', '', `查看生图提示词${seed != null ? `（Seed ${seed || '0 · 随机'}）` : ''}`));
                         details.append(element('pre', '', tag.positive || ''));
                         row.append(details);
@@ -1852,6 +1875,8 @@ class Theater {
             if (values[name] != null) form[name].value = values[name];
         }
         this.setStudioModel(values.model);
+        this.studioCg = values.cgGroup ? { group: values.cgGroup, variant: values.variant,
+            frame: this.frame()?.id, key: this.keyId, prompt: values.prompt } : null;
         form.label.value = '';
         this.openPane('studio');
         form.label.focus();
@@ -1880,7 +1905,9 @@ class Theater {
             const worldInfo = await this.host.readWorldbooks(this.settings.worldbooks, [session.chat[frame.message]?.mes]);
             const previous = visualState(this.frames, segment.id, session?.room.direction);
             const reusable = reuseCatalog(this.library(), session?.room.direction);
-            const plan = kind === 'sprite'
+            const currentCg = kind === 'cg' && session?.room.direction?.[this.directionJobKeyFor(frame.message)]
+                ?.plan.find(item => item.cgGroup && item.frames.includes(frame.id));
+            const plan = currentCg ? [currentCg] : kind === 'sprite'
                 ? [studioSprite(segment, form.actor.value, previous, memory, viewer, this.settings.fanworkRoster)].filter(Boolean)
                 : await planReply(complete('direction'), [segment], previous, memory, { [kind]: true }, undefined, {
                     guide: this.settings.directorGuide, reusable, viewer,
@@ -1897,10 +1924,13 @@ class Theater {
             }
             const tags = await makeTags(complete('tags'), this.settings.templates[kind], plan[0], segment, memory, undefined, null, this.settings.tagGuide, viewer, {
                 fanworkRoster: this.settings.fanworkRoster, cardHints, model: form.model.value, worldInfo,
+                cgReference: cgReference(plan[0], session?.room.direction),
             });
             if (this.keyId === key && form.kind.value === kind && form.prompt.value === original) {
                 form.prompt.value = tags.positive;
                 form.negative.value = '';
+                this.studioCg = plan[0].cgGroup ? { group: plan[0].cgGroup, variant: plan[0].visual.variant,
+                    frame: frame.id, key, prompt: tags.positive } : null;
             }
         } catch (error) {
             this.announce(error.message);
@@ -1921,7 +1951,11 @@ class Theater {
         const spriteState = values.kind === 'sprite' && this.frame()
             ? studioSprite(this.frame(), values.actor, {}, null, this.session()?.viewer || '', [])?.visual
             : null;
-        values.seed = imageSeed(values.kind, spriteState, this.host.library());
+        const cg = this.studioCg;
+        if (values.kind === 'cg' && cg && cg.key === this.keyId && cg.frame === this.frame()?.id && cg.prompt === values.prompt) {
+            Object.assign(values, { nsfwActive: true, cgGroup: cg.group, variant: cg.variant });
+        }
+        values.seed = values.cgGroup?.seed ?? imageSeed(values.kind, spriteState, this.host.library());
         let payload;
         try { payload = buildImageRequest(values, this.settings.novel); }
         catch (error) { this.announce(error.message); return; }
@@ -2004,6 +2038,7 @@ class Theater {
             const priorSprite = prior ? { appearance: prior.appearance?.slice(0, 1000), tags: prior.prompt?.slice(0, 1500) } : null;
             const tags = await makeTags(complete, this.settings.templates[kind], item, segment, memory, undefined, priorSprite, this.settings.tagGuide, session.viewer || '', {
                 fanworkRoster: this.settings.fanworkRoster, cardHints: session.cardHints || [], model, worldInfo,
+                cgReference: cgReference(item, session.room.direction),
             });
             let linkedAssetId = null;
             await this.mutateRoom(room => {
@@ -2012,6 +2047,12 @@ class Theater {
                 job.tags ||= {};
                 job.tags[item.id] = tags;
                 linkedAssetId = job.done?.[item.id] || null;
+                if (item.cgGroup) {
+                    for (const other of Object.values(room.direction)) {
+                        const linked = other.plan.find(p => p.cgGroup && p.signature === item.signature);
+                        if (linked) (other.tags ||= {})[linked.id] = { ...tags };
+                    }
+                }
             });
             if (linkedAssetId) {
                 const existing = this.host.library().find(a => a.id === linkedAssetId);
@@ -2127,6 +2168,7 @@ class Theater {
             model,
             seed,
             ...(asset.recipe.nsfwActive ? { nsfwActive: true } : {}),
+            ...(asset.recipe.cgGroup ? { cgGroup: asset.recipe.cgGroup } : {}),
         };
         let payload;
         try { payload = buildImageRequest(values, this.settings.novel); }

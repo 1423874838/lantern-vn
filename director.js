@@ -1,6 +1,7 @@
 import { artworkFor, EMOTE_TYPES, FX_TYPES, isViewerName, MOTION_TYPES, normalizeLabel, WEATHER_TYPES } from './story.js';
 import { composeBatchTagPrompt, composeDecisionPrompt, composeTagPrompt, modelForKind } from './preferences.js';
 import { contentTags } from './tag-writing.js';
+import { alternate, cgTrack, previousCgGroup } from './cg-variants.js';
 import { spriteChanges, spriteStates } from './sprite-state.js';
 
 const text = (value, limit = 200) => typeof value === 'string' ? value.trim().slice(0, limit) : '';
@@ -139,7 +140,9 @@ export function visualState(frames, origin, ledger) {
     const events = Object.values(ledger || {}).flatMap(job => job.plan
         .filter(item => job.done?.[item.id] && indices.has(item.frame) && indices.get(item.frame) < limit));
     events.sort((a, b) => indices.get(a.frame) - indices.get(b.frame));
-    for (const item of events) applyState(states, item);
+    for (const item of events) if (!item.cgGroup) applyState(states, item);
+    states.activeCg = previousCgGroup(frames, limit, ledger);
+    if (states.activeCg) states.activeNsfwPosition = states.activeCg.withdrawn ? '' : states.activeCg.visual.position;
     return states;
 }
 
@@ -296,12 +299,20 @@ export function validatePlan(raw, segments, previous, kinds, memory, viewer, { f
     const plan = [];
     const local = sprites ?? (kinds.sprite ? localSprites(segments, previous, memory, viewer, fanworkRoster) : new Map());
     let activeCgItem = null;
+    const track = cgTrack(previous.activeCg, plan);
     for (const [index, segment] of segments.entries()) {
-        const row = rows[index];
+        let row = rows[index];
+        const mode = kinds.cg && track(row, segment, state.background);
+        const stageOnly = mode === 'stage' || mode === 'withdraw';
+        if (stageOnly) row = { ...row, cg: null, transition: false, rhythm: 0 };
+        if (mode === 'peak' || mode === 'still') row = { ...row, rhythm: 0, fx: mode === 'peak' ? 'peak' : undefined };
         // Stage effects and CG coverage control display only. They cannot veto a local change.
         if (local.has(segment.id)) plan.push(...local.get(segment.id));
         if (effectsOut) {
-            const effect = parseSegmentEffect(row, segment, viewer);
+            const effect = parseSegmentEffect(row, segment, viewer) || (mode ? {} : null);
+            if (stageOnly) effect.stageOnly = true;
+            if (mode === 'withdraw') effect.withdrawal = true;
+            if (mode === 'peak' || mode === 'still') effect.cgStill = true;
             if (effect) {
                 effectsOut[segment.id] = effect;
                 // A long paragraph may span multiple dialogue pages. Do not replay one-shot cues.
@@ -310,9 +321,16 @@ export function validatePlan(raw, segments, previous, kinds, memory, viewer, { f
                     if (effect.present) ongoing.present = effect.present;
                     if (effect.rhythm) ongoing.rhythm = effect.rhythm;
                     if (effect.transition) ongoing.transition = true;
+                    if (effect.stageOnly) ongoing.stageOnly = true;
+                    if (effect.cgStill) ongoing.cgStill = true;
+                    if (effect.withdrawal) ongoing.withdrawal = true;
                     if (Object.keys(ongoing).length) effectsOut[id] = ongoing;
                 }
             }
+        }
+        if (mode && !stageOnly) {
+            activeCgItem = null;
+            continue;
         }
         if (row.transition === true) {
             activeCgItem = null;
@@ -320,7 +338,6 @@ export function validatePlan(raw, segments, previous, kinds, memory, viewer, { f
             continue;
         }
         const cgRow = row.cg;
-        const nsfwActive = Boolean(cgRow?.nsfwActive || (cgRow?.hold && activeCgItem?.visual?.nsfwActive));
         if (cgRow?.hold === true && cgRow?.needed !== true && activeCgItem) {
             for (const fid of segment.frames) {
                 if (!activeCgItem.frames.includes(fid)) activeCgItem.frames.push(fid);
@@ -329,11 +346,10 @@ export function validatePlan(raw, segments, previous, kinds, memory, viewer, { f
         }
         if (cgRow?.needed !== true && cgRow?.hold !== true) {
             activeCgItem = null;
-            if (!nsfwActive) state.activeNsfwPosition = '';
+            state.activeNsfwPosition = '';
         }
         for (const kind of ['background', 'cg']) {
             if (!kinds[kind]) continue;
-            if (nsfwActive && kind !== 'cg') continue;
             const result = row[kind];
             if (kind === 'cg' ? result?.needed !== true : result?.changed !== true) continue;
             let visual, prior;
@@ -348,23 +364,14 @@ export function validatePlan(raw, segments, previous, kinds, memory, viewer, { f
                 const position = text(result.position, 120);
                 const moment = text(result.moment, 230);
                 if (!moment && !position) continue;
-                const posKey = normalizeLabel(position);
-                if (nsfwActive && posKey && activeCgItem?.visual?.nsfwActive && normalizeLabel(activeCgItem.visual?.position) === posKey) {
-                    // Same active NSFW position: keep existing CG on screen instead of regenerating.
-                    for (const fid of segment.frames) {
-                        if (!activeCgItem.frames.includes(fid)) activeCgItem.frames.push(fid);
-                    }
-                    continue;
-                }
                 visual = {
                     location: text(result.location) || state.background?.location || '',
                     moment: moment || position,
                     ...(position ? { position } : {}),
-                    ...(nsfwActive ? { nsfwActive: true } : {}),
                 };
             }
             const signature = kind === 'cg'
-                ? [visual.location, visual.position || visual.moment, visual.nsfwActive ? 'nsfw' : ''].map(normalizeLabel).join('|')
+                ? [visual.location, visual.position || visual.moment, ''].map(normalizeLabel).join('|')
                 : visualSignature(kind, visual);
             if (prior && visualSignature(kind, prior) === signature || kind === 'cg' && state.cg.includes(signature)) continue;
             const item = { id: `${segment.id}-${kind}`, frame: segment.id, frames: [...segment.frames], kind, signature, visual };
@@ -393,7 +400,9 @@ export async function planReply(completion, segments, state, memory, kinds, sign
     const packed = packSegments(segments);
     const allowedKinds = { background: !!kinds.background, cg: !!kinds.cg };
     const result = await completion(composeDecisionPrompt(guide), {
-        allowedKinds, previous: { present: state.present, background: state.background, cg: state.cg.slice(-18), activeNsfwPosition: state.activeNsfwPosition }, visualMemory: memory,
+        allowedKinds, previous: { present: state.present, background: state.background, cg: state.cg.slice(-18), activeNsfwPosition: state.activeNsfwPosition,
+            activeCg: state.activeCg?.withdrawn ? undefined : state.activeCg?.visual,
+            withdrawnCg: state.activeCg?.withdrawn ? state.activeCg.visual : undefined }, visualMemory: memory,
         worldInfo: worldInfo || undefined, cardHints: cardHints.slice(0, 8), fanworkRoster: fanworkRoster.slice(0, 24),
         viewer: { name: viewer }, reusableVisuals, ...packed,
     }, signal, batchOptions(segments.length, 160));
@@ -424,7 +433,15 @@ export async function makeBatchTags(completion, requests, signal, {
     const priorIds = new Map();
     const priorSprites = {};
     const roster = new Set(kinds.includes('cg') ? fanworkRoster.slice(0, 24) : []);
-    const tasks = requests.map(({ item, segment, model, prior }, index) => {
+    const groupIds = new Map();
+    const references = {};
+    const tasks = requests.map(({ item, segment, model, prior, cgReference }, index) => {
+        let group;
+        if (item.cgGroup) {
+            if (!groupIds.has(item.cgGroup.id)) groupIds.set(item.cgGroup.id, 'g' + (groupIds.size + 1));
+            group = groupIds.get(item.cgGroup.id);
+            if (cgReference) references[group] = contentTags(cgReference).slice(0, 2500);
+        }
         if (item.kind === 'sprite') {
             const match = matchFanwork(item.visual.actor, fanworkRoster);
             if (match) roster.add(match);
@@ -436,7 +453,7 @@ export async function makeBatchTags(completion, requests, signal, {
         }
         return {
             id: 't' + (index + 1), kind: item.kind, targetModel: model || modelForKind(null, item.kind), acceptedChange: tagVisual(item.visual),
-            segmentId: segmentIds.get(segment.id), priorSprite: priorIds.get(prior?.id),
+            segmentId: segmentIds.get(segment.id), group, priorSprite: priorIds.get(prior?.id),
             camera: item.kind === 'cg' ? (item.visual.nsfwActive ? 'third-person-allowed' : 'first-person') : undefined,
         };
     });
@@ -444,15 +461,22 @@ export async function makeBatchTags(completion, requests, signal, {
         viewer: { name: viewer }, visualMemory: memory, worldInfo: worldInfo || undefined,
         cardHints: kinds.some(kind => kind !== 'background') ? cardHints.slice(0, 8) : undefined,
         fanworkRoster: roster.size ? [...roster] : undefined, priorSprites: priorIds.size ? priorSprites : undefined,
+        cgReferences: Object.keys(references).length ? references : undefined,
         ...packed, tasks,
     }, signal, batchOptions(tasks.length, 512));
     signal?.throwIfAborted();
     const rows = orderedResults(parseJson(raw)?.tags, tasks.map(task => task.id), '批量标签');
     // Validate the complete set before saving any tags or spending Anlas.
+    const groupPrompts = new Set();
     return new Map(rows.map((row, i) => {
         const positive = contentTags(text(row.positive, 3500));
         if (!positive || (row.kind != null && row.kind !== tasks[i].kind)) {
             throw new Error('任务 ' + row.id + ' 的画面内容或素材类型无效，请检查 Tag 后重试。');
+        }
+        if (tasks[i].group) {
+            const key = tasks[i].group + ':' + positive.toLowerCase().replace(/\s+/g, '');
+            if (groupPrompts.has(key)) throw new Error('同组 CG 差分的 Tag 完全相同，请重新生成。');
+            groupPrompts.add(key);
         }
         return [requests[i].item.id, { positive }];
     }));
@@ -473,6 +497,7 @@ export async function makeTags(completion, template, item, segment, memory, sign
         visualMemory: memory,
         worldInfo: worldInfo || undefined,
         priorSprite: priorContent(priorSprite),
+        cgReference: item.cgGroup && options.cgReference ? contentTags(options.cgReference).slice(0, 2500) : undefined,
         spatialState: segment.spatialState || undefined,
         appearanceState: segment.appearanceState || undefined,
         viewer: { name: viewer, camera: item.kind === 'cg' ? (nsfwCg ? 'third-person-allowed' : 'first-person') : undefined },
@@ -504,9 +529,16 @@ export function previousSpriteId(frames, item, room) {
 export function effectiveCues(frames, cursor, ledger, inferEyes = false) {
     const marks = new Map();
     const effectMarks = new Map();
+    const variants = new Map();
+    let currentCg;
     for (const job of Object.values(ledger || {})) {
         for (const item of job.plan) {
             const asset = job.done?.[item.id];
+            if (item.cgGroup) {
+                if (asset) variants.set(item.signature, asset);
+                if (item.frames.includes(frames[cursor]?.id)) currentCg = item;
+                continue;
+            }
             if (!asset) continue;
             for (const id of item.kind === 'cg' ? item.frames : [item.frame]) {
                 if (!marks.has(id)) marks.set(id, {});
@@ -566,7 +598,15 @@ export function effectiveCues(frames, cursor, ledger, inferEyes = false) {
             }
         }
     }
+    let cgAlt;
+    if (currentCg) {
+        const other = alternate(currentCg.visual.variant);
+        cg = variants.get(currentCg.signature);
+        cgAlt = other ? variants.get(currentCg.cgGroup.id + '/' + other) : undefined;
+        if (!cg) { cg = cgAlt; cgAlt = undefined; }
+    }
     return {
+        cgAlt, cgStill: currentEffects?.cgStill, stageOnly: currentEffects?.stageOnly,
         background, sprite: sprites.get(normalizeLabel(actor)), sprites, cg,
         exited, present, eyeState, rhythm: currentEffects?.rhythm,
         transition: Boolean(currentEffects?.transition),

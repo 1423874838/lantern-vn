@@ -1,0 +1,132 @@
+// A group is one uninterrupted pose, never a global lookup by pose name.
+// The group and seed are saved with the plan before remote tagging or drawing.
+export const alternate = variant => variant === 'deep' ? 'shallow' : variant === 'shallow' ? 'deep' : null;
+
+export function variantLabel(visual) {
+    const oral = visual?.contact === 'oral';
+    switch (visual?.variant) {
+        case 'deep': return oral ? '深喉' : '完全插入';
+        case 'shallow': return oral ? '刚含入' : '浅插入';
+        case 'internal': return '内射';
+        case 'external': return '外射';
+        default: return '';
+    }
+}
+
+const clean = value => typeof value === 'string' ? value.trim().slice(0, 120) : '';
+const key = value => clean(value).normalize('NFKC').toLowerCase().replace(/\s+/gu, '');
+const isFinish = value => value === 'internal' || value === 'external';
+
+function newGroup() {
+    return { id: crypto.randomUUID(), seed: crypto.getRandomValues(new Uint32Array(1))[0] || 1 };
+}
+
+// A withdrawal may be the final paragraph of a reply. Remember its old
+// group only for an immediate external result, never for the next cycle.
+export function previousCgGroup(frames, limit, ledger) {
+    let index = limit - 1;
+    const jobs = Object.values(ledger || {});
+    let withdrawn = false;
+    while (index >= 0) {
+        const frame = frames[index];
+        if (frame.role === 'choices') { index--; continue; }
+        if (!jobs.some(job => job.effects?.[frame.id]?.withdrawal)) break;
+        withdrawn = true;
+        index--;
+    }
+    if (index < 0) return null;
+    const id = frames[index].id;
+    for (const job of jobs) {
+        const item = job.plan.find(entry => entry.cgGroup && entry.frames.includes(id));
+        if (item) return { group: item.cgGroup, visual: item.visual, withdrawn };
+    }
+    return null;
+}
+
+// Return only the variants actually needed. Both movement frames are created
+// together. Each ending is added once on the paragraph that calls for it.
+export function cgTrack(previous, plan) {
+    let active = previous?.withdrawn ? null : previous || null;
+    let withdrawn = previous?.withdrawn ? previous : null;
+    const items = new Map();
+
+    function ensure(group, visual, variant, segment) {
+        const signature = group.id + '/' + variant;
+        if (!items.has(signature)) {
+            const item = {
+                id: segment.id + '-cg-' + variant, kind: 'cg', frame: segment.id, frames: [],
+                signature, cgGroup: group, visual: { ...visual, variant },
+            };
+            items.set(signature, item);
+            plan.push(item);
+        }
+        return items.get(signature);
+    }
+
+    return (row, segment, background) => {
+        const cg = row.cg;
+        const phase = cg?.phase;
+        const finishing = isFinish(phase);
+        if (phase === 'withdraw') {
+            withdrawn = active || withdrawn;
+            active = null;
+            return 'withdraw';
+        }
+        const prior = active || (phase === 'external' ? withdrawn : null);
+        withdrawn = null;
+        const continuation = cg?.hold === true && cg.needed !== true && cg.nsfwActive !== false && prior;
+        if (row.transition === true || (!cg?.nsfwActive && !continuation && !finishing && phase !== 'cycle')) {
+            active = null;
+            return null;
+        }
+        if (cg.adults === false || cg.photorealistic === true) {
+            active = null;
+            return 'stage';
+        }
+        const old = prior?.visual;
+        const position = clean(cg.position) || old?.position || '当前体位';
+        const location = clean(cg.location) || old?.location || background?.location || '';
+        const contact = cg.contact === 'oral' || cg.contact === 'penetration' ? cg.contact
+            : /口交|深喉|oral|fellatio/i.test(position) ? 'oral' : old?.contact || 'penetration';
+        const same = old && !cg.restart && old.contact === contact
+            && key(old.position) === key(position) && key(old.location) === key(location);
+        const group = same ? prior.group : newGroup();
+        const variant = finishing ? phase
+            : same && continuation && !phase && isFinish(old.variant) ? old.variant
+            : (same && alternate(old.variant)) || 'deep';
+        const moment = (typeof cg.moment === 'string' && cg.moment.trim().slice(0, 230)) || (same && old.moment) || position;
+        const visual = { nsfwActive: true, position, location, contact, moment, variant };
+        const item = ensure(group, visual, variant, segment);
+        if (alternate(variant)) ensure(group, visual, alternate(variant), segment);
+        item.frames.push(...segment.frames);
+        active = { group, visual };
+        return isFinish(variant) ? (finishing && (!same || old.variant !== variant) ? 'peak' : 'still') : 'pair';
+    };
+}
+
+// Link a continued floor to the same asset IDs, even if the preceding floor
+// stopped at tags only. A new pose always has new IDs, even at the same place.
+export function carryCgAssets(job, ledger) {
+    const groups = new Map(job.plan.filter(item => item.cgGroup).map(item => [item.signature, item]));
+    if (!groups.size) return;
+    for (const prior of Object.values(ledger || {})) {
+        for (const entry of prior.plan) {
+            const item = entry.cgGroup && groups.get(entry.signature);
+            if (!item) continue;
+            const assetId = prior.done?.[entry.id] || entry.assetId;
+            if (assetId) item.assetId = assetId;
+            const tag = prior.tags?.[entry.id];
+            if (tag?.positive) job.tags[item.id] = { ...tag };
+            if (prior.done?.[entry.id] && !job.reused.includes(item.id)) job.reused.push(item.id);
+        }
+    }
+}
+
+export function cgReference(item, ledger) {
+    if (!item.cgGroup) return;
+    for (const job of Object.values(ledger || {})) {
+        const other = job.plan.find(entry => entry.cgGroup?.id === item.cgGroup.id
+            && entry.signature !== item.signature && alternate(entry.visual.variant) && job.tags?.[entry.id]?.positive);
+        if (other) return job.tags[other.id].positive;
+    }
+}

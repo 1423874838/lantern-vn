@@ -220,9 +220,21 @@
     63% { translate: .7% .34%; scale: 1.038; }
     84% { translate: -.2% -.1%; scale: 1.031; }
 }
-.lv-camera[data-rhythm="1"] { --lv-impact: .42%; animation: lv-pulse 1300ms ease-in-out infinite; }
-.lv-camera[data-rhythm="2"] { --lv-impact: .9%; animation: lv-pulse 810ms ease-in-out infinite; }
-.lv-camera[data-rhythm="3"] { --lv-impact: 1.5%; animation: lv-pulse 470ms ease-in-out infinite; }
+.lv-camera[data-rhythm="1"] { --lv-impact: .42%; --lv-cycle: 1300ms; }
+.lv-camera[data-rhythm="2"] { --lv-impact: .9%; --lv-cycle: 810ms; }
+.lv-camera[data-rhythm="3"] { --lv-impact: 1.5%; --lv-cycle: 470ms; }
+.lv-camera:is([data-rhythm="1"], [data-rhythm="2"], [data-rhythm="3"]) {
+    animation: lv-pulse var(--lv-cycle) ease-in-out infinite;
+}
+/* Keep the first CG opaque under the alternating layer, including with reduced motion. */
+.lv-cg-alt { opacity: 0; }
+.lv-camera[data-drift="true"] .lv-cg.lv-cg-alt {
+    animation: lv-cg-alternate var(--lv-cycle, 1300ms) ease-in-out 320ms infinite, lv-cg-drift 11s ease-in-out infinite;
+}
+@keyframes lv-cg-alternate {
+    0%, 24%, 100% { opacity: 0; }
+    50%, 74% { opacity: 1; }
+}
 @keyframes lv-pulse {
     0%, 100% { transform: scale(1.032) translateY(0); }
     27% { transform: scale(1.044) translate(.18%, var(--lv-impact)); }
