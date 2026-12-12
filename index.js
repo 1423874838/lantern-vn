@@ -1,7 +1,7 @@
-import { artworkFor, buildImageRequest, buildStory, isViewerName, KINDS, MODELS, normalizeLabel, SIZE } from './story.js';
+import { artworkFor, buildImageRequest, buildStory, filterStory, isViewerName, KINDS, MODELS, normalizeLabel, SIZE } from './story.js';
 import { createHost, demoAssets, demoChat, readImage } from './host.js';
 import { actorNamesMatch, actorSpriteSeed, bookAt, describeVisual, effectiveCues, makeTags, planReply, previousSpriteId, replySegments, reusableAsset, reuseCatalog, stageSprites, VISUAL_FIELDS, visualState } from './director.js';
-import { filterText, modelForKind } from './preferences.js';
+import { modelForKind } from './preferences.js';
 import { isV5 } from './providers.js';
 import { showSettings } from './settings-ui.js';
 import { AmbientCanvas, EMOTE_GLYPHS, emoteCountForIntensity, inferBeatEffects, inferWeather, isTransitionNarration } from './effects.js';
@@ -88,6 +88,9 @@ const markup = `
             <input data-ui="input" aria-label="发言" placeholder="输入你的下一句话…" maxlength="10000" autocomplete="off">
             <button type="submit" class="lv-primary">发送<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21 3-7 18-4-8-8-4zM10 13 21 3"/></svg></button>
         </form>
+        <button type="button" class="lv-redraw" data-action="redraw" title="重绘当前页素材">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4v6h6m12 10v-6h-6M4 9a8.5 8.5 0 0 1 15-2m1 8a8.5 8.5 0 0 1-15 2"/></svg>重绘
+        </button>
         <button type="button" class="lv-mode" data-action="demo">演示</button>
     </footer>
     <div class="lv-status" data-ui="status" aria-live="polite" hidden></div>
@@ -96,6 +99,7 @@ const markup = `
         <div class="lv-drawer-head"><h2 data-ui="drawerTitle"></h2><button type="button" class="lv-close" data-action="drawerClose" aria-label="关闭面板"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 5 14 14M19 5 5 19"/></svg></button></div>
         <div class="lv-drawer-body" data-ui="historyPane" hidden></div>
         <div class="lv-drawer-body" data-ui="directionPane" hidden></div>
+        <div class="lv-drawer-body" data-ui="redrawPane" hidden></div>
         <div class="lv-drawer-body" data-ui="settingsPane" hidden></div>
         <div class="lv-drawer-body" data-ui="libraryPane" hidden>
             <div class="lv-filter" aria-label="素材分类">
@@ -139,7 +143,7 @@ const markup = `
     </section>
 </div>`;
 
-const paneTitles = { history: '剧情回看', direction: '当前编排', library: '素材库', studio: 'NovelAI 生图', settings: '设置' };
+const paneTitles = { history: '剧情回看', direction: '当前编排', redraw: '重绘当前页', library: '素材库', studio: 'NovelAI 生图', settings: '设置' };
 
 function element(tag, className, text) {
     const node = document.createElement(tag);
@@ -207,6 +211,7 @@ class Theater {
         this.ambient = new AmbientCanvas(this.ui.particles);
         const form = this.ui.studioForm.elements;
         this.setStudioModel(modelForKind(this.settings.novel, form.kind.value));
+        this.bindStageAdvance();
         this.dialog.addEventListener('click', event => this.click(event));
         this.dialog.addEventListener('keydown', event => this.key(event));
         this.dialog.addEventListener('keyup', event => this.keyUp(event));
@@ -225,6 +230,7 @@ class Theater {
             void this.generate();
         });
         form.kind.addEventListener('change', () => { this.setStudioModel(); this.syncForm(); });
+        form.model.addEventListener('change', () => this.syncForm());
         this.ui.cue.addEventListener('change', () => void this.mutateRoom(room => { room.cues = this.ui.cue.checked; }));
         this.ui.file.addEventListener('change', () => void this.importFile(this.ui.file.files[0]));
         for (const node of [this.ui.background, this.ui.backgroundPrev, this.ui.cg]) {
@@ -292,7 +298,7 @@ class Theater {
         if (edited && this.settings.regex.some(rule => rule.enabled) && !filtered) {
             if (this.filtering) return;
             this.filtering = true;
-            filterText(chat.map(item => item?.is_system ? '' : item?.mes ?? ''), this.settings.regex)
+            filterStory(chat, this.settings.regex)
                 .then(values => ({ values }), error => ({ error }))
                 .then(result => {
                     this.filtering = false;
@@ -308,14 +314,12 @@ class Theater {
             const atEnd = this.cursor >= this.frames.length - 1;
             const hadFrames = this.frames.length > 0;
             if (edited) {
-                this.filteredChat = filtered?.values
-                    ? chat.map((item, i) => item && ({ ...item, mes: filtered.values[i] }))
-                    : chat;
+                this.filteredStory = filtered?.values;
                 this.regexError = filtered?.error;
                 this.lastRegex = regexKey;
                 if (this.regexError) this.announce(this.regexError.message);
             }
-            this.frames = buildStory(this.filteredChat ?? chat, this.library().filter(asset => asset.kind === 'sprite').map(asset => asset.actor), viewer);
+            this.frames = buildStory(chat, this.library().filter(asset => asset.kind === 'sprite').map(asset => asset.actor), viewer, this.filteredStory);
             this.cache = messages;
             this.lastViewer = viewer;
             if (changed) {
@@ -350,8 +354,14 @@ class Theater {
                     if (next >= 0) this.cursor = next;
                 }
             }
+            if (this.demo && this.demoSentAt != null) {
+                const start = this.frames.findIndex(frame => frame.message >= this.demoSentAt);
+                if (start >= 0) this.cursor = start;
+                this.demoSentAt = null;
+            }
             this.paint();
             if (this.drawer === 'history') this.renderHistory(this.historyPage);
+            if (this.drawer === 'redraw') this.renderRedraw();
             if (this.drawer === 'direction') this.renderDirection();
             if (changed && this.drawer === 'library') this.renderLibrary();
         } else {
@@ -474,7 +484,7 @@ class Theater {
                 this.announce(`编排中：正在判定 ${segments.length} 段正文的演出变化…`);
                 const previous = visualState(this.frames, origin, session.room.direction);
                 const memory = bookAt(floor, settings.useBook);
-                const worldInfo = await this.host.readWorldbooks(settings.worldbooks, segments.map(s => s.text));
+                const worldInfo = await this.host.readWorldbooks(settings.worldbooks, [session.chat[floor]?.mes]);
                 const reusable = reuseCatalog(this.host.library(), session.room.direction);
                 const plan = await planReply(complete, segments, previous, memory, settings.kinds, signal, {
                     guide: settings.directorGuide, reusable, viewer,
@@ -490,7 +500,7 @@ class Theater {
             }
 
             const memory = bookAt(floor, settings.useBook);
-            const worldInfo = await this.host.readWorldbooks(settings.worldbooks, segments.map(s => s.text));
+            const worldInfo = await this.host.readWorldbooks(settings.worldbooks, [session.chat[floor]?.mes]);
 
             // 预筛选：跳过玩家自身立绘、复用已有素材，得到实际需要生成的新图列表
             const pendingItems = [];
@@ -613,6 +623,7 @@ class Theater {
             }
             this.paint();
             if (this.drawer === 'direction') this.renderDirection();
+            if (this.drawer === 'redraw') this.renderRedraw();
         }
     }
 
@@ -757,6 +768,8 @@ class Theater {
         const activeFx = frameChanged ? (frame?.fx || directed.fx || inferred.fx || null) : null;
 
         const views = isTransition ? [] : stageSprites(this.frames, this.cursor, room, assets, directed, session?.viewer);
+        this.pageAssets = [...new Map([art.cg, ...views.map(view => view.asset), art.background]
+            .filter(Boolean).map(asset => [asset.id, asset])).values()];
         this.paintSprites(views, activeMotion, activeEmote);
         this.paintCg(art.cg);
 
@@ -790,7 +803,8 @@ class Theater {
             this.ui.choices.hidden = !isChoicePage;
             if (isChoicePage) {
                 this.stopTypewriter(false);
-                if (frameChanged || !this.ui.choices.children.length) {
+                if (frameChanged || this.ui.choices.dataset.source !== JSON.stringify(frame.choices)) {
+                    this.ui.choices.dataset.source = JSON.stringify(frame.choices);
                     this.ui.choices.replaceChildren(...frame.choices.map((choice, idx) => {
                         const btn = element('button', 'lv-choice-btn');
                         btn.type = 'button';
@@ -892,33 +906,45 @@ class Theater {
         if (container._clearTimer) clearTimeout(container._clearTimer);
         container.replaceChildren();
         container.hidden = false;
+        // Follow the rendered image (bottom-aligned object-fit:contain), not the
+        // slot width. Alternate across a broad arc, leaving the face clear.
+        const portrait = container.parentElement.querySelector('.lv-sprite:not(.lv-sprite-ghost)');
+        const angles = [158, 26, 115, -4, 191, 65, 139, 9, 170, 46];
+        const lifetime = 960;
+        container.style.setProperty('--lv-glyph-time', lifetime + 'ms');
         let emitted = 0;
         const emitOne = () => {
+            if (!container.isConnected) { clearInterval(container._burstTimer); return; }
+            const height = Math.min(portrait.clientHeight, portrait.naturalWidth
+                ? portrait.clientWidth * portrait.naturalHeight / portrait.naturalWidth : portrait.clientHeight);
+            const radius = Math.max(48, Math.min(165, height * .185, this.ui.stage.clientWidth * .24));
+            const angle = (angles[emitted % angles.length] + Math.random() * 8 - 4) * Math.PI / 180;
+            container.style.bottom = (height * .875) + 'px';
             emitted += 1;
             while (container.children.length >= 5) {
                 container.firstElementChild?.remove();
             }
             const item = element('span', 'lv-emote-glyph', glyph.symbol);
             item.dataset.tone = glyph.tone;
-            const dx = Math.round((Math.random() - 0.5) * 86);
-            const dy = Math.round((Math.random() - 0.5) * 44);
+            const dx = Math.round(Math.cos(angle) * radius);
+            const dy = Math.round(-Math.sin(angle) * radius * .65);
             const rot = Math.round((Math.random() - 0.5) * 26);
             item.style.setProperty('--lv-ex', `${dx}px`);
             item.style.setProperty('--lv-ey', `${dy}px`);
             item.style.setProperty('--lv-erot', `${rot}deg`);
             container.append(item);
-            setTimeout(() => item.remove(), 560);
+            setTimeout(() => item.remove(), lifetime);
             if (emitted >= count) {
                 clearInterval(container._burstTimer);
                 container._burstTimer = null;
                 container._clearTimer = setTimeout(() => {
                     if (!container.children.length) container.hidden = true;
-                }, 600);
+                }, lifetime + 50);
             }
         };
         emitOne();
         if (count > 1) {
-            container._burstTimer = setInterval(emitOne, 95);
+            container._burstTimer = setInterval(emitOne, 205);
         }
     }
 
@@ -961,6 +987,13 @@ class Theater {
             }
             const img = slot.querySelector('.lv-sprite');
             const burst = slot.querySelector('.lv-emote-burst');
+            if (burst.dataset.frame !== this.frame()?.id) {
+                clearInterval(burst._burstTimer);
+                clearTimeout(burst._clearTimer);
+                burst.replaceChildren();
+                burst.hidden = true;
+                burst.dataset.frame = this.frame()?.id || '';
+            }
             slot.dataset.speaking = String(view.speaking);
             slot.dataset.breathe = String(Boolean(this.settings.stageEffects && (view.speaking || views.length === 1)));
             slot.style.setProperty('--lv-sprite-x', `${slots[i]}%`);
@@ -1001,8 +1034,44 @@ class Theater {
         }
     }
 
+    bindStageAdvance() {
+        // Match controls within our stage only. Host wrappers can have
+        // contenteditable="false" and host gesture handlers may swallow click.
+        const { stage } = this.ui;
+        const onStage = target => !this.drawer && stage.contains(target)
+            && !stage.contains(target.closest('button, input, select, textarea, a, summary, [contenteditable="true"]'));
+        let down, tap;
+        this.dialog.addEventListener('pointerdown', event => {
+            tap = null;
+            down = event.isPrimary && event.button === 0 && onStage(event.target)
+                ? { id: event.pointerId, x: event.clientX, y: event.clientY, start: event.timeStamp } : null;
+        }, true);
+        this.dialog.addEventListener('pointercancel', () => { down = null; }, true);
+        this.dialog.addEventListener('pointerup', event => {
+            const press = down;
+            down = null;
+            if (!press || press.id !== event.pointerId || !onStage(event.target)) return;
+            tap = event.timeStamp;
+            if (event.timeStamp - press.start > 650 || Math.hypot(event.clientX - press.x, event.clientY - press.y) > 12) return;
+            this.advance();
+        }, true);
+        this.dialog.addEventListener('click', event => {
+            if (tap != null && event.detail && event.timeStamp - tap < 750) {
+                tap = null;
+                event.preventDefault();
+                event.stopPropagation();
+                return;
+            }
+            if (onStage(event.target)) {
+                event.stopPropagation();
+                this.advance();
+            }
+        }, true);
+    }
+
     advance() {
         if (this.uiHidden) { this.setUiHidden(false); return; }
+        if (this.drawer) return;
         if (this.typing) { this.stopTypewriter(true); return; }
         if (this.cursor < this.frames.length - 1) this.jump(this.cursor + 1);
     }
@@ -1036,7 +1105,7 @@ class Theater {
         if (this.skipping || this.ctrlSkipping) {
             this.stopTypewriter(true);
             this.skipTimer = setInterval(() => {
-                if (this.drawer || this.cursor >= this.frames.length - 1) {
+                if (this.drawer || this.frame()?.role === 'choices' || this.cursor >= this.frames.length - 1) {
                     this.setSkip(false);
                     this.ctrlSkipping = false;
                     return;
@@ -1133,9 +1202,6 @@ class Theater {
         else if (action === 'cancelImage') this.imageRequest?.abort();
         else if (action === 'save') void this.savePending();
         else if (action === 'discard' && !this.saving) { this.pending = null; this.renderPending(); }
-        else if (!control && !this.drawer && !target.closest('.lv-top, .lv-footer, .lv-drawer, .lv-scrim, .lv-progress-pill, button, input, textarea, select, a, label, summary, [contenteditable]')) {
-            this.advance();
-        }
     }
 
     async send() {
@@ -1144,10 +1210,9 @@ class Theater {
         if (!text || !session || this.sending) return;
         if (this.demo) {
             this.ui.input.value = '';
-            const start = this.previewChat.length;
+            this.demoSentAt = this.previewChat.length;
             this.previewChat.push({ name: '你', is_user: true, mes: text }, { name: '林汐', mes: '[[motion:nod]][[emote:sparkle]]<林汐>「好。那就从写下这封信的那天说起吧。」</林汐>' });
             this.refresh(true);
-            this.jump(this.frames.findIndex(frame => frame.message === start));
             return;
         }
         this.sending = true;
@@ -1168,6 +1233,7 @@ class Theater {
     }
 
     openPane(name, control) {
+        if (name !== 'settings') this.balanceRequest?.abort();
         const previous = this.drawer;
         if (control) this.drawerReturn = control;
         this.drawer = name;
@@ -1184,6 +1250,7 @@ class Theater {
             this.ui.drawerTitle.textContent = paneTitles[name];
             if (name === 'history') this.renderHistory();
             if (name === 'direction') this.renderDirection();
+            if (name === 'redraw') this.renderRedraw();
             if (name === 'library') this.renderLibrary();
             if (name === 'studio') this.syncForm();
             if (name === 'settings') showSettings(this.ui.settingsPane, this, this.settingsTab);
@@ -1589,6 +1656,7 @@ ${tag.negative || ''}`),
     }
 
     syncForm() {
+        if (this.drawer === 'redraw') this.renderRedraw();
         const form = this.ui.studioForm.elements;
         const kind = form.kind.value;
         const sprite = kind === 'sprite';
@@ -1639,7 +1707,7 @@ ${tag.negative || ''}`),
             const cardHints = session?.cardHints || [];
             const complete = (...args) => this.host.complete(profile, ...args);
             const memory = bookAt(frame.message, this.settings.useBook);
-            const worldInfo = await this.host.readWorldbooks(this.settings.worldbooks, [segment.text]);
+            const worldInfo = await this.host.readWorldbooks(this.settings.worldbooks, [session.chat[frame.message]?.mes]);
             const previous = visualState(this.frames, segment.id, session?.room.direction);
             const reusable = reuseCatalog(this.library(), session?.room.direction);
             const plan = await planReply(complete, [segment], previous, memory, { [kind]: true }, undefined, {
@@ -1751,7 +1819,7 @@ ${tag.negative || ''}`),
         try {
             const complete = (...args) => this.host.complete(profile, ...args);
             const memory = bookAt(floor, this.settings.useBook);
-            const worldInfo = await this.host.readWorldbooks(this.settings.worldbooks, [segment.text]);
+            const worldInfo = await this.host.readWorldbooks(this.settings.worldbooks, [session.chat[floor]?.mes]);
             const priorId = kind === 'sprite' ? previousSpriteId(this.frames, item, session.room ?? {}) : null;
             const prior = this.host.library().find(asset => asset.id === priorId)?.recipe;
             const priorSprite = prior ? { appearance: prior.appearance?.slice(0, 1000), tags: prior.prompt?.slice(0, 1500) } : null;
@@ -1784,6 +1852,7 @@ ${tag.negative || ''}`),
         } finally {
             this.suggesting = false;
             if (this.drawer === 'direction') this.renderDirection();
+            if (this.drawer === 'redraw') this.renderRedraw();
             if (this.drawer === 'library') this.renderLibrary();
         }
     }
@@ -1808,6 +1877,50 @@ ${tag.negative || ''}`),
         this.announce(`已从素材库删除「${asset.label}」。`);
         if (this.drawer === 'library') this.renderLibrary();
         if (this.drawer === 'direction') this.renderDirection();
+    }
+
+    renderRedraw() {
+        const pane = this.ui.redrawPane;
+        const drafts = new Map(Array.from(pane.querySelectorAll('textarea[data-asset]'), field => [field.dataset.asset, field.value]));
+        const assets = this.pageAssets || [];
+        if (!assets.length) {
+            pane.replaceChildren(element('p', 'lv-empty', '当前页还没有立绘、背景或 CG。'));
+            return;
+        }
+        const busy = Boolean(this.imageRequest || this.directionRequest || this.saving || this.suggesting);
+        pane.replaceChildren(element('p', 'lv-help', this.demo
+            ? '演示模式仅供预览。打开酒馆聊天后可选择对应素材重绘。'
+            : '每次只生成所选的一张图，可能消耗 Anlas。将使用最新参数原地替换，复用同一素材的页面也会更新。'));
+        for (const asset of assets) {
+            const row = element('article', 'lv-redraw-item');
+            const image = element('img', 'lv-thumb lv-thumb-' + asset.kind);
+            image.src = asset.url;
+            image.alt = '';
+            const label = [KINDS[asset.kind], asset.actor, asset.label].filter(Boolean).join(' · ');
+            const detail = element('div', 'lv-card-info');
+            const model = modelForKind(this.settings.novel, asset.kind);
+            detail.append(element('strong', '', label), element('span', '', MODELS[model]));
+            row.append(image, detail);
+            let prompt;
+            if (!asset.recipe?.prompt && !this.demo) {
+                prompt = element('textarea');
+                prompt.dataset.asset = asset.id;
+                prompt.value = drafts.get(asset.id) || '';
+                prompt.rows = 2;
+                prompt.maxLength = 3500;
+                prompt.placeholder = '此素材没有生成记录，重绘前请填写画面提示词';
+                prompt.setAttribute('aria-label', label + '提示词');
+                row.append(prompt);
+            }
+            const redraw = button('重绘', () => {
+                if (prompt && !prompt.value.trim()) { prompt.focus(); return; }
+                void this.redrawAsset(prompt ? { ...asset, recipe: { prompt: prompt.value.trim() } } : asset);
+            });
+            redraw.className = 'lv-primary';
+            redraw.disabled = this.demo || busy || !this.host.ready;
+            row.append(redraw);
+            pane.append(row);
+        }
     }
 
     async redrawAsset(asset) {
@@ -1836,6 +1949,7 @@ ${tag.negative || ''}`),
         catch (error) { this.announce(error.message); return; }
         const controller = new AbortController();
         this.imageRequest = controller;
+        if (this.drawer === 'redraw') this.renderRedraw();
         if (this.drawer === 'library') this.renderLibrary();
         if (this.drawer === 'direction') this.renderDirection();
         this.announce(`正在按最新设置重绘${KINDS[kind]}「${asset.label}」…`);
@@ -1845,13 +1959,14 @@ ${tag.negative || ''}`),
             const url = await this.host.saveImage(dataUrl, controller.signal);
             controller.signal.throwIfAborted();
             const recipe = { ...asset.recipe, ...values, model, seed: payload.seed };
-            this.host.updateAsset(asset.id, { url, recipe });
+            if (!this.host.updateAsset(asset.id, { url, recipe })) throw new Error('原素材已移除，未替换其他图片。');
             this.announce(`已重绘并更新「${asset.label}」（${MODELS[model] || model}）。`);
         } catch (error) {
             this.announce(controller.signal.aborted ? '已取消重绘。' : error.message || '重绘失败。');
         } finally {
             this.imageRequest = null;
             this.paint();
+            if (this.drawer === 'redraw') this.renderRedraw();
             if (this.drawer === 'library') this.renderLibrary();
             if (this.drawer === 'direction') this.renderDirection();
         }

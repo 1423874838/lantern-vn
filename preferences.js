@@ -26,7 +26,7 @@ export const QUALITY_TAGS = {
     'nai-diffusion-5-full': 'very aesthetic, masterpiece, no text',
     'nai-diffusion-5-curated': 'very aesthetic, masterpiece, no text',
     'nai-diffusion-4-5-full': 'location, very aesthetic, masterpiece, no text',
-    'nai-diffusion-4-5-curated': 'location, masterpiece, no text, rating:general',
+    'nai-diffusion-4-5-curated': 'location, masterpiece, no text, -0.8::feet::, rating:general',
     'nai-diffusion-4-full': 'no text, best quality, very aesthetic, absurdres',
     'nai-diffusion-4-curated': 'rating:general, best quality, very aesthetic, absurdres',
     'nai-diffusion-3': 'best quality, amazing quality, very aesthetic, absurdres',
@@ -451,6 +451,10 @@ export function modelForKind(novel, kind) {
     return novel?.backgroundModel || 'nai-diffusion-4-5-full';
 }
 
+export const BACKGROUND_PARAMS = Object.freeze({
+    sampler: 'k_euler', scheduler: 'karras', steps: 28, scale: 5.5, cfgRescale: 0, varietyBoost: true,
+});
+
 export function defaultPreferences() {
     return {
         autoplayMs: 1900,
@@ -471,7 +475,8 @@ export function defaultPreferences() {
             spriteModel: 'nai-diffusion-5-full',
             cgModel: 'nai-diffusion-5-full',
             backgroundModel: 'nai-diffusion-4-5-full',
-            sampler: 'k_euler_ancestral', scheduler: 'karras', steps: 28, scale: 5, sizes: structuredClone(IMAGE_SIZES),
+            sampler: 'k_euler_ancestral', scheduler: 'karras', steps: 28, scale: 5, cfgRescale: 0,
+            backgroundParams: { ...BACKGROUND_PARAMS }, sizes: structuredClone(IMAGE_SIZES),
         },
         templates: { ...DEFAULT_TEMPLATES }, directorGuide: DIRECTOR_GUIDE, tagGuide: TAG_WRITING_GUIDE,
     };
@@ -500,8 +505,14 @@ export function normalizePreferences(input) {
         && savedTag !== version13TagGuide && savedTag !== version14TagGuide && savedTag !== version151TagGuide && savedTag !== version160TagGuide
         ? savedTag : defaults.tagGuide;
     const savedNovel = data.novel || {};
-    const migratedBgModel = !savedNovel.backgroundModel || savedNovel.backgroundModel === 'nai-diffusion-4-full'
-        ? defaults.novel.backgroundModel : savedNovel.backgroundModel;
+    // Preserve existing shared values once. Subsequent edits to either profile are independent.
+    const legacyParams = {};
+    if (!savedNovel.backgroundParams && savedNovel.sampler) {
+        for (const key of ['sampler', 'scheduler', 'steps', 'scale']) {
+            if (savedNovel[key] != null) legacyParams[key] = savedNovel[key];
+        }
+        legacyParams.varietyBoost = false;
+    }
     const novel = {
         ...defaults.novel,
         ...savedNovel,
@@ -509,7 +520,8 @@ export function normalizePreferences(input) {
         backgroundNegative: typeof savedNovel.backgroundNegative === 'string' ? savedNovel.backgroundNegative : defaults.novel.backgroundNegative,
         spriteModel: savedNovel.spriteModel || defaults.novel.spriteModel,
         cgModel: savedNovel.cgModel || defaults.novel.cgModel,
-        backgroundModel: migratedBgModel,
+        backgroundModel: savedNovel.backgroundModel || defaults.novel.backgroundModel,
+        backgroundParams: { ...BACKGROUND_PARAMS, ...legacyParams, ...savedNovel.backgroundParams },
         sizes: { ...defaults.novel.sizes, ...savedNovel.sizes },
     };
     const fanworkRoster = Array.isArray(data.fanworkRoster)
@@ -564,6 +576,13 @@ export function saveKey(id, key, remember) {
 export function remembersKey(id) {
     try { return Boolean(localStorage.getItem(secretName(id))); } catch { return false; }
 }
+
+// Keep complete metadata blocks even if they follow </ta_zh>. An untagged
+// reply still has useful prose, so the first alternative passes it through.
+export const STORY_RULES = [
+    { enabled: true, pattern: /^(?![\s\S]*?<ta_zh\b)([\s\S]+)$|(<(ta_zh|details|ta_choices)\b[^>]*>[\s\S]*?<\/\3\s*>)|[\s\S]+?(?=<(?:ta_zh|details|ta_choices)\b|$)/.source, flags: 'gi', replacement: '$1$2' },
+    { enabled: true, pattern: /<bbi_image\b[^>]*>[\s\S]*?<\/bbi_image\s*>/.source, flags: 'gi', replacement: '' },
+];
 
 export function validateRegex(pattern, flags) {
     if (!pattern || pattern.length > 1000 || !/^[gimsuyd]*$/.test(flags)) throw new Error('正则不能为空，且标志应从 gimsuyd 中选择。');

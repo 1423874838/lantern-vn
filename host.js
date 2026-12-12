@@ -1,6 +1,6 @@
 import { DEMO_ACTOR, KINDS } from './story.js';
 import { normalizePreferences, readKey } from './preferences.js';
-import { generateNovelDirect, isV5, sideCompletion } from './providers.js';
+import { generateNovelDirect, isV5, novelBalance, sideCompletion } from './providers.js';
 
 const STORE = 'lantern-vn';
 const PROMPT_KEY = 'lantern-vn-performance';
@@ -10,7 +10,9 @@ export const demoChat = Object.freeze([
     { name: DEMO_ACTOR, mes: '[[weather:rain]]（雨水在玻璃上蜿蜒而下，书店的灯一盏盏亮了起来。）' },
     { name: DEMO_ACTOR, mes: '[[motion:nod]][[emote:sparkle]]<林汐>「你终于来了。我还以为今天等不到你了。」</林汐>' },
     { name: DEMO_ACTOR, mes: '[[fx:flash]]（她从旧书里抽出一封没有署名的信，指尖停在火漆上。）' },
-    { name: DEMO_ACTOR, mes: '[[motion:lean]][[emote:ellipsis]]<林汐>「这封信在我这里放了七年。今晚，要和我一起打开它吗？」</林汐>' },
+    { name: DEMO_ACTOR, mes: '[[motion:lean]][[emote:ellipsis]]<林汐>「这封信在我这里放了七年。今晚，要和我一起打开它吗？」</林汐>'
+        + '<ta_choices><ta_plot>一起拆开这封信。</ta_plot><ta_bond>先听听你这七年的故事。</ta_bond>'
+        + '<ta_fun>猜猜信里写了什么。</ta_fun><ta_explore>看看火漆上的图案。</ta_explore></ta_choices>' },
 ]);
 export const demoAssets = Object.freeze([
     { id: 'demo-sprite', kind: 'sprite', actor: DEMO_ACTOR, label: '静候', url: assetFile('bookseller.webp') },
@@ -306,6 +308,7 @@ export function createHost(getContext) {
                 throw error;
             }
         },
+        novelBalance(key, signal) { return novelBalance(getContext(), key, signal); },
         generate(body, signal) {
             const key = readKey('novelai');
             // Always route V5 via official NovelAI API; also route V4/V4.5/V3 directly when a NovelAI Key is configured

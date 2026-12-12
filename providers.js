@@ -5,26 +5,53 @@ export function isV5(model) { return /^nai-diffusion-5-(?:full|curated)$/.test(m
 export function isV4(model) { return /^nai-diffusion-4(?:-5)?-(?:full|curated)$/.test(model); }
 
 async function proxyRequest(context, target, key, body, signal, request) {
+    const query = body === undefined;
     const useProxy = Boolean(globalThis.__TAURITAVERN__ || globalThis.__TAURI_RUNNING__ || globalThis.__TAURI_INTERNALS__);
     const send = (url, viaProxy) => request(url, {
-        method: 'POST',
+        method: query ? 'GET' : 'POST',
         headers: {
             ...(viaProxy ? context?.getRequestHeaders?.() : {}),
-            'Content-Type': 'application/json',
+            ...(!query ? { 'Content-Type': 'application/json' } : {}),
             ...(key ? { Authorization: `Bearer ${key}` } : {}),
         },
         body: JSON.stringify(body),
-        signal: AbortSignal.any([AbortSignal.timeout(120000), ...signal ? [signal] : []]),
+        ...(query ? { cache: 'no-store', redirect: 'error' } : {}),
+        signal: AbortSignal.any([AbortSignal.timeout(query ? 15000 : 120000), ...signal ? [signal] : []]),
         credentials: viaProxy ? 'same-origin' : 'omit',
     });
 
     if (useProxy) {
         const proxied = await send(`/proxy/${encodeURIComponent(target)}`, true);
-        if (proxied.status !== 404) return proxied;
+        if (proxied.status !== 404 && !(query && proxied.status === 405)) return proxied;
         // Older TauriTavern builds without /proxy/* return 404; fall back to direct fetch.
         return send(target, false);
     }
     return send(target, false);
+}
+
+export async function novelBalance(context, key, signal, request = fetch) {
+    if (!key?.trim()) throw new Error('请先填写 NovelAI Key。');
+    let response, result;
+    try {
+        response = await proxyRequest(context, 'https://image.novelai.net/user/subscription', key.trim(), undefined, signal, request);
+        if (response.ok) result = await response.json();
+    } catch (error) {
+        if (signal?.aborted) throw error;
+        throw new Error(error.name === 'TimeoutError' ? '余额查询超时，请重试。' : '无法读取余额，请检查网络或代理。');
+    }
+    if ([401, 403].includes(response.status)) throw new Error('NovelAI 密钥无效或无账户读取权限。');
+    if (response.status === 429) throw new Error('查询过于频繁，请稍后刷新。');
+    if (!response.ok) throw new Error(`余额查询失败（HTTP ${response.status}）。`);
+    const data = result?.subscription ?? result;
+    const amount = n => Number.isFinite(n) && n >= 0 ? n : null;
+    const fixed = amount(data?.trainingStepsLeft?.fixedTrainingStepsLeft);
+    const purchased = amount(data?.trainingStepsLeft?.purchasedTrainingSteps);
+    const usage = data?.usage;
+    const percent = usage?.isNegative ? 0 : amount(usage?.percent);
+    const extra = amount(usage?.purchasedPercent);
+    if ([fixed, purchased, percent, extra].every(n => n === null)) throw new Error('账户未返回免费额度或点数信息。');
+    return { fixed, purchased, total: fixed === null || purchased === null ? null : fixed + purchased,
+        percent, extra, unavailable: usage?.isNegative === true };
 }
 
 export async function sideCompletion(context, profile, system, data, signal, options = {}) {
@@ -118,6 +145,13 @@ export async function novelPng(response) {
 
 export function novelPacket(body) {
     const { prompt, negative_prompt, model, sampler, scheduler, steps, scale, width, height, seed, transparent } = body;
+    const sampling = {
+        cfg_rescale: body.cfg_rescale ?? 0,
+        ...(sampler === 'k_euler_ancestral' ? { deliberate_euler_ancestral_bug: false, prefer_brownian: true } : {}),
+    };
+    if (body.variety_boost && !isV5(model)) {
+        sampling.skip_cfg_above_sigma = Math.sqrt(width * height / 1011712) * (model.startsWith('nai-diffusion-4-5-') ? 58 : 19);
+    }
     const caption = value => ({ caption: { base_caption: value, char_captions: [] }, use_coords: false, use_order: true });
     const negCaption = value => ({ caption: { base_caption: value, char_captions: [] }, legacy_uc: false });
     if (isV5(model)) {
@@ -128,7 +162,7 @@ export function novelPacket(body) {
                 params_version: 4, width, height, scale, sampler, steps, seed, n_samples: 1, noise_schedule: 'karras',
                 ucPreset: 0, qualityToggle: false, negative_prompt,
                 v4_prompt: caption(prompt), v4_negative_prompt: negCaption(negative_prompt),
-                ...transparency,
+                ...sampling, ...transparency,
             },
         };
     }
@@ -137,7 +171,8 @@ export function novelPacket(body) {
             input: prompt, model, action: 'generate',
             parameters: {
                 params_version: 3, width, height, scale, sampler, steps, seed, n_samples: 1, noise_schedule: scheduler,
-                ucPreset: 0, qualityToggle: false, cfg_rescale: 0, dynamic_thresholding: false, controlnet_strength: 1,
+                ucPreset: 3, qualityToggle: true, ...sampling, dynamic_thresholding: false, controlnet_strength: 1,
+                add_original_image: true, reference_strength_multiple: [], reference_image_multiple_cached: [],
                 legacy: false, legacy_v3_extend: false, use_coords: false, legacy_uc: false, characterPrompts: [],
                 negative_prompt, v4_prompt: caption(prompt), v4_negative_prompt: negCaption(negative_prompt),
             },
@@ -147,7 +182,7 @@ export function novelPacket(body) {
         input: prompt, model, action: 'generate',
         parameters: {
             params_version: 1, width, height, scale, sampler, steps, seed, n_samples: 1, noise_schedule: scheduler,
-            ucPreset: 0, qualityToggle: false, sm: false, sm_dyn: false, negative_prompt,
+            ucPreset: 0, qualityToggle: false, ...sampling, sm: false, sm_dyn: false, negative_prompt,
         },
     };
 }

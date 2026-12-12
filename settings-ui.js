@@ -1,5 +1,5 @@
 import { KINDS, MODELS } from './story.js';
-import { apiEndpoint, composeDecisionPrompt, composeTagPrompt, DEFAULT_TEMPLATES, DIRECTOR_GUIDE, filterText, readKey, remembersKey, SAMPLERS, saveKey, SCHEDULES, TAG_WRITING_GUIDE, TYPEWRITER_SPEEDS, validateRegex } from './preferences.js';
+import { apiEndpoint, BACKGROUND_PARAMS, composeDecisionPrompt, composeTagPrompt, DEFAULT_TEMPLATES, DIRECTOR_GUIDE, filterText, readKey, remembersKey, SAMPLERS, saveKey, SCHEDULES, STORY_RULES, TAG_WRITING_GUIDE, TYPEWRITER_SPEEDS, validateRegex } from './preferences.js';
 import { isV5 } from './providers.js';
 
 const sections = { general: '演出', regex: '正则', novel: 'NovelAI', api: '副 API', templates: '生图提示词' };
@@ -11,6 +11,7 @@ function node(tag, text) {
 }
 
 export function showSettings(container, theater, selected = 'general') {
+    theater.balanceRequest?.abort();
     theater.settingsTab = selected;
     const prefs = theater.settings;
     const tabs = node('nav');
@@ -26,7 +27,7 @@ export function showSettings(container, theater, selected = 'general') {
     }
     container.replaceChildren(tabs, form);
 
-    function add(label, type, value, config = {}) {
+    function add(label, type, value, config = {}, parent = form) {
         const wrap = node('label');
         wrap.className = type === 'checkbox' ? 'lv-check' : 'lv-field';
         const input = node(type === 'textarea' || type === 'select' ? type : 'input');
@@ -36,7 +37,7 @@ export function showSettings(container, theater, selected = 'general') {
         else input.value = value ?? '';
         for (const [key, val] of Object.entries(config)) if (key !== 'options') input[key] = val;
         wrap.append(...(type === 'checkbox' ? [input, node('span', label)] : [node('span', label), input]));
-        form.append(wrap);
+        parent.append(wrap);
         return input;
     }
 
@@ -174,7 +175,14 @@ export function showSettings(container, theater, selected = 'general') {
             render();
             list.lastElementChild.querySelector('input:not([type=checkbox])').focus();
         });
-        help('按列表顺序清理剧场正文，替换文本留空即删除。输入表达式本身，无需两侧斜杠。酒馆原消息不变。');
+        action('添加正文提取规则', () => {
+            if (drafts.length + STORY_RULES.length > 30) return theater.announce('正则规则最多 30 条。');
+            for (const rule of STORY_RULES) {
+                if (!drafts.some(item => item.pattern === rule.pattern && item.enabled)) drafts.push({ ...rule });
+            }
+            render();
+        });
+        help('正则只用于编排分句。状态和选项从原文读取，酒馆消息不变。预设保留 ta_zh、details、ta_choices 并移除 bbi_image。若替换旧规则，请先停用旧的提取或删除规则。');
         const sample = add('测试正文', 'textarea', '', { rows: 3, maxLength: 10000 });
         const sampleResult = node('pre');
         sampleResult.className = 'lv-sample';
@@ -190,35 +198,134 @@ export function showSettings(container, theater, selected = 'general') {
         save(next => { validate(); next.regex = drafts; });
     } else if (selected === 'novel') {
         const options = prefs.novel;
-        const positive = add('立绘 / CG 固定正面提示词（V5）', 'textarea', options.positive, { rows: 3, maxLength: 2500 });
-        const negative = add('立绘 / CG 固定负面提示词（V5）', 'textarea', options.negative, { rows: 3, maxLength: 2500 });
-        const backgroundPositive = add('场景背景固定正面提示词（V4 / V4.5）', 'textarea', options.backgroundPositive, { rows: 3, maxLength: 2500 });
-        const backgroundNegative = add('场景背景固定负面提示词（V4 / V4.5）', 'textarea', options.backgroundNegative, { rows: 3, maxLength: 2500 });
-        const spriteModel = add('立绘模型（V5 原生透明底）', 'select', options.spriteModel, { options: Object.fromEntries(Object.entries(MODELS).filter(([id]) => isV5(id))) });
-        const cgModel = add('角色 CG 模型（默认 V5）', 'select', options.cgModel, { options: MODELS });
-        const backgroundModel = add('场景背景模型（默认 V4.5）', 'select', options.backgroundModel, { options: MODELS });
-        const sampler = add('采样器', 'select', options.sampler, { options: SAMPLERS });
-        const scheduler = add('噪声调度（V5 固定 Karras）', 'select', options.scheduler, { options: Object.fromEntries(SCHEDULES.map(id => [id, id])) });
-        const steps = add('步数', 'number', options.steps, { min: 1, max: 50, required: true });
-        const scale = add('提示词引导强度', 'number', options.scale, { min: 1, max: 10, step: 0.1, required: true });
-        const sizes = Object.fromEntries(Object.entries(KINDS).map(([kind, label]) => [kind, ['宽', '高'].map((axis, i) =>
-            add(`${label}${axis}度`, 'number', options.sizes[kind][i], { min: 64, max: 2048, step: 64, required: true }))]));
-        const key = add('NovelAI Key（V5 / V4 通用）', 'password', readKey('novelai'), { maxLength: 500, autocomplete: 'off' });
+        const key = add('NovelAI Key', 'password', readKey('novelai'), { maxLength: 500, autocomplete: 'off' });
         const remember = add('在当前设备记住 NovelAI Key', 'checkbox', remembersKey('novelai'));
-        help('立绘（V5 原生透明底）与角色 CG（V5 完整场景，不设透明底）默认使用 V5；场景背景默认使用 V4.5。填写此处的 NovelAI Key 后，V5 与 V4.5 均经酒馆 /proxy 或自动回退直连官方接口生成。修改此页参数后，可在素材库或「当前编排」点击「按最新设置重绘」原地更新已有图片。');
+        const account = node('div');
+        account.className = 'lv-account';
+        const info = node('div');
+        info.setAttribute('aria-live', 'polite');
+        const refresh = node('button', '刷新余额');
+        refresh.type = 'button';
+        account.append(info, refresh);
+        form.append(account);
+        function resetBalance() {
+            theater.balanceRequest?.abort();
+            info.textContent = key.value.trim() ? '点击刷新查询当前密钥的额度与点数。' : '填写密钥后可查询免费额度与 Anlas。';
+            refresh.disabled = !key.value.trim();
+        }
+        async function queryBalance() {
+            theater.balanceRequest?.abort();
+            const controller = new AbortController();
+            theater.balanceRequest = controller;
+            refresh.disabled = true;
+            info.textContent = '正在读取余额…';
+            try {
+                const result = await theater.host.novelBalance(key.value, controller.signal);
+                if (controller.signal.aborted) return;
+                const points = n => n === null ? '未返回' : n.toLocaleString();
+                const quota = result.unavailable ? '暂不可用' : result.percent === null ? '未返回' : result.percent + '%';
+                info.replaceChildren(
+                    node('strong', 'V5 免费额度 ' + quota + (result.extra ? ' · 额外 ' + result.extra + '%' : '')),
+                    node('strong', 'Anlas ' + points(result.total)),
+                    node('span', '订阅 ' + points(result.fixed) + ' · 购买 ' + points(result.purchased)),
+                );
+            } catch (error) {
+                if (!controller.signal.aborted) info.textContent = error.message;
+            } finally {
+                if (!controller.signal.aborted) refresh.disabled = false;
+            }
+        }
+        key.oninput = resetBalance;
+        refresh.onclick = queryBalance;
+        resetBalance();
+        if (key.value.trim()) void queryBalance();
+
+        const nav = node('nav');
+        nav.className = 'lv-novel-tabs';
+        nav.setAttribute('aria-label', '生图参数分组');
+        form.append(nav);
+        const groups = {};
+        function select(id) {
+            theater.novelTab = id;
+            for (const [name, group] of Object.entries(groups)) {
+                group.panel.hidden = name !== id;
+                group.button.setAttribute('aria-pressed', String(name === id));
+            }
+        }
+        for (const [id, label] of [['characters', '立绘 / CG'], ['background', '场景背景']]) {
+            const bg = id === 'background';
+            const params = bg ? options.backgroundParams : options;
+            const button = node('button', label);
+            button.type = 'button';
+            button.onclick = () => select(id);
+            nav.append(button);
+            const panel = node('section');
+            panel.className = 'lv-novel-panel';
+            panel.setAttribute('aria-label', label);
+            panel.addEventListener('invalid', () => select(id), true);
+            form.append(panel);
+            const field = (label, type, value, config) => add(label, type, value, config, panel);
+            const fields = {};
+            groups[id] = { button, panel, fields };
+            const tagBox = { rows: 3, maxLength: 2500 };
+            fields.positive = field('固定正面提示词', 'textarea', bg ? options.backgroundPositive : options.positive, tagBox);
+            fields.negative = field('固定负面提示词', 'textarea', bg ? options.backgroundNegative : options.negative, tagBox);
+            const kinds = bg ? ['background'] : ['sprite', 'cg'];
+            for (const kind of kinds) {
+                const models = kind === 'sprite' ? Object.fromEntries(Object.entries(MODELS).filter(([id]) => isV5(id))) : MODELS;
+                fields[kind] = field(kind === 'sprite' ? '立绘模型（原生透明底）' : KINDS[kind] + '模型',
+                    'select', options[kind + 'Model'], { options: models });
+            }
+            fields.sampler = field('采样器', 'select', params.sampler, { options: SAMPLERS });
+            fields.scheduler = field('噪声调度（V5 固定 Karras）', 'select', params.scheduler,
+                { options: Object.fromEntries(SCHEDULES.map(value => [value, value])) });
+            fields.steps = field('步数', 'number', params.steps, { min: 1, max: 50, required: true });
+            fields.scale = field('提示词引导强度', 'number', params.scale, { min: 1, max: 10, step: 0.1, required: true });
+            for (const kind of kinds) {
+                fields[kind + 'Size'] = ['宽度', '高度'].map((axis, i) =>
+                    field(KINDS[kind] + axis, 'number', options.sizes[kind][i], { min: 64, max: 2048, step: 64, required: true }));
+            }
+            fields.cfgRescale = field('引导强度重缩放（CFG Rescale）', 'number', params.cfgRescale, { min: 0, max: 1, step: 0.01, required: true });
+            fields.cfgRescale.parentElement.classList.add('lv-wide-field');
+            if (bg) {
+                fields.varietyBoost = field('多样性增强（V5 不适用）', 'checkbox', params.varietyBoost);
+                const preset = node('button', '载入 V4.5 背景参考参数');
+                preset.type = 'button';
+                preset.onclick = () => {
+                    fields.background.value = 'nai-diffusion-4-5-full';
+                    for (const [name, value] of Object.entries(BACKGROUND_PARAMS)) {
+                        if (name === 'varietyBoost') fields[name].checked = value;
+                        else fields[name].value = value;
+                    }
+                    theater.announce('已载入背景参考参数，保留提示词和尺寸。保存后生效。');
+                };
+                panel.append(preset);
+            }
+        }
+        select(theater.novelTab || 'characters');
+        help('切换子菜单会保留草稿。保存时同时更新两组参数，已有图片可在主界面选择重绘。');
         save(next => {
-            const dimensions = Object.fromEntries(Object.entries(sizes).map(([kind, fields]) => [kind, fields.map(field => field.valueAsNumber)]));
-            for (const [kind, [width, height]] of Object.entries(dimensions)) if (width * height > 3145728) throw new Error(`${KINDS[kind]}的总像素不能超过 3,145,728。`);
+            const novel = next.novel;
+            for (const [id, { fields }] of Object.entries(groups)) {
+                const bg = id === 'background';
+                const params = bg ? novel.backgroundParams : novel;
+                for (const name of ['steps', 'scale', 'cfgRescale']) params[name] = fields[name].valueAsNumber;
+                for (const name of ['sampler', 'scheduler']) params[name] = fields[name].value;
+                if (bg) params.varietyBoost = fields.varietyBoost.checked;
+                novel[bg ? 'backgroundPositive' : 'positive'] = fields.positive.value.trim();
+                novel[bg ? 'backgroundNegative' : 'negative'] = fields.negative.value.trim();
+                for (const kind of bg ? ['background'] : ['sprite', 'cg']) {
+                    const [width, height] = fields[kind + 'Size'].map(field => field.valueAsNumber);
+                    if (width * height > 3145728) {
+                        select(id);
+                        throw new Error(KINDS[kind] + '的总像素不能超过 3,145,728。');
+                    }
+                    novel.sizes[kind] = [width, height];
+                    novel[kind + 'Model'] = fields[kind].value;
+                }
+            }
+            novel.model = novel.backgroundModel;
             saveKey('novelai', key.value.trim(), remember.checked);
-            next.novel = {
-                positive: positive.value.trim(), negative: negative.value.trim(),
-                backgroundPositive: backgroundPositive.value.trim(), backgroundNegative: backgroundNegative.value.trim(),
-                model: backgroundModel.value,
-                spriteModel: spriteModel.value,
-                cgModel: cgModel.value,
-                backgroundModel: backgroundModel.value,
-                sampler: sampler.value, scheduler: scheduler.value, steps: steps.valueAsNumber, scale: scale.valueAsNumber, sizes: dimensions,
-            };
         });
     } else if (selected === 'api') {
         const active = prefs.profiles.find(profile => profile.id === prefs.activeProfile);
