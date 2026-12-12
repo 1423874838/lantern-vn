@@ -1,6 +1,6 @@
 import { artworkFor, buildImageRequest, buildStory, filterStory, isViewerName, KINDS, MODELS, normalizeLabel, SIZE } from './story.js';
 import { createHost, demoAssets, demoChat, readImage } from './host.js';
-import { actorNamesMatch, actorSpriteSeed, bookAt, describeVisual, effectiveCues, makeBatchTags, makeTags, planReply, previousSpriteId, replySegments, reusableAsset, reuseCatalog, stageSprites, VISUAL_FIELDS, visualState } from './director.js';
+import { actorNamesMatch, actorSpriteSeed, bookAt, describeVisual, effectiveCues, makeBatchTags, makeTags, planReply, previousSpriteId, replySegments, reusableAsset, reuseCatalog, stageSprites, studioSprite, VISUAL_FIELDS, visualState } from './director.js';
 import { modelForKind } from './preferences.js';
 import { isV5 } from './providers.js';
 import { showSettings } from './settings-ui.js';
@@ -384,8 +384,8 @@ class Theater {
         void this.directReply({ floor: next.message });
     }
 
-    activeProfile() {
-        const profile = this.settings.profiles.find(item => item.id === this.settings.activeProfile);
+    activeProfile(settings = this.settings) {
+        const profile = settings.profiles.find(item => item.id === settings.activeProfile);
         if (!profile) throw new Error('请先在「设置 → 副 API」保存并选用配置。');
         return profile;
     }
@@ -463,10 +463,10 @@ class Theater {
         let context;
         const loadContext = async () => {
             if (!context) {
-                const profile = this.activeProfile();
+                let profile;
                 const memory = bookAt(floor, settings.useBook);
                 const worldInfo = await this.host.readWorldbooks(settings.worldbooks, [session.chat[floor]?.mes]);
-                context = { complete: (...args) => this.host.complete(profile, ...args), memory, worldInfo };
+                context = { complete: (...args) => this.host.complete(profile ??= this.activeProfile(settings), ...args), memory, worldInfo };
             }
             signal.throwIfAborted();
             return context;
@@ -492,7 +492,7 @@ class Theater {
                 const { complete, memory, worldInfo } = await loadContext();
                 const reusable = reuseCatalog(this.host.library(), session.room.direction);
                 const plan = await planReply(complete, segments, previous, memory, settings.kinds, signal, {
-                    guide: settings.directorGuide, reusable, viewer,
+                    guide: settings.directorGuide, reusable, viewer, stageEffects: settings.stageEffects,
                     fanworkRoster: settings.fanworkRoster, cardHints, worldInfo,
                 });
                 const effects = plan.effects && Object.keys(plan.effects).length ? plan.effects : undefined;
@@ -506,6 +506,7 @@ class Theater {
 
             // 预筛选：跳过玩家自身立绘、复用已有素材，得到实际需要生成的新图列表
             const pendingItems = [];
+            const pendingSprites = new Map();
             const library = this.host.library();
             const catalog = reuseCatalog(library, this.session()?.room.direction);
             for (const item of job.plan) {
@@ -528,6 +529,15 @@ class Theater {
                     job.done[item.id] = assetId;
                     await commit(job);
                 } else {
+                    // A → B → A in one batch: keep both cues, generate the first state once.
+                    if (item.kind === 'sprite' && item.visual.stateKey) {
+                        const source = pendingSprites.get(item.signature);
+                        if (source && !job.tags?.[item.id]) {
+                            source.repeats.push(item.id);
+                            continue;
+                        }
+                        if (!source) pendingSprites.set(item.signature, { id: item.id, repeats: [] });
+                    }
                     pendingItems.push(item);
                 }
             }
@@ -599,6 +609,13 @@ class Theater {
                         throw new Error(`NAI 出图失败（第 ${doneImages + 1}/${totalNeeded} 张 · ${KINDS[kind]}）：${err.message}`);
                     }
                     job.done[item.id] = item.assetId;
+                    const source = pendingSprites.get(item.signature);
+                    if (source?.id === item.id) {
+                        for (const repeat of source.repeats) {
+                            job.done[repeat] = item.assetId;
+                            (job.reused ||= []).push(repeat);
+                        }
+                    }
                     doneImages += 1;
                     await commit(job);
                     this.setProgress(`NAI 出图中 (${doneImages}/${totalNeeded})`);
@@ -1716,10 +1733,12 @@ ${tag.negative || ''}`),
             const worldInfo = await this.host.readWorldbooks(this.settings.worldbooks, [session.chat[frame.message]?.mes]);
             const previous = visualState(this.frames, segment.id, session?.room.direction);
             const reusable = reuseCatalog(this.library(), session?.room.direction);
-            const plan = await planReply(complete, [segment], previous, memory, { [kind]: true }, undefined, {
-                guide: this.settings.directorGuide, reusable, viewer,
-                fanworkRoster: this.settings.fanworkRoster, cardHints, worldInfo,
-            });
+            const plan = kind === 'sprite'
+                ? [studioSprite(segment, form.actor.value, previous, memory, viewer, this.settings.fanworkRoster)].filter(Boolean)
+                : await planReply(complete, [segment], previous, memory, { [kind]: true }, undefined, {
+                    guide: this.settings.directorGuide, reusable, viewer,
+                    fanworkRoster: this.settings.fanworkRoster, cardHints, worldInfo,
+                });
             if (!plan.length) { this.announce('这一段没有需要生成的同类画面。'); return; }
             const reused = this.library().find(asset => asset.id === reusableAsset(plan[0], reusable));
             if (reused && this.keyId === key && this.frame()?.id === frame.id && await this.host.hasImage(reused.url)) {

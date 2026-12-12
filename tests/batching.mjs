@@ -8,7 +8,7 @@ const kinds = { sprite: true, background: true, cg: true };
 const templates = { sprite: 'SPRITE_ONLY', background: 'BACKGROUND_ONLY', cg: 'CG_ONLY' };
 const segments = Array.from({ length: 31 }, (_, i) => ({
     id: 'frame-' + i, frames: ['frame-' + i], actor: '林汐', speaker: '林汐',
-    spatialState: '站在窗前', appearanceState: '蓝围巾', text: '台词 ' + i,
+    spatialState: '站在窗前', appearanceState: '林汐｜态：表情' + Math.min(i, 7) + '｜衣：蓝围巾', text: '台词 ' + i,
 }));
 const requests = segments.slice(0, 2).map(segment => ({
     segment, item: { id: segment.id + '-background', kind: 'background', visual: { location: '书店' } },
@@ -19,15 +19,18 @@ test('31 segments and 13 new images use one request per stage, including an exte
     const calls = [];
     const complete = async (system, data, signal, options) => {
         calls.push(data.tasks ? 'tags' : 'plan');
-        assert.deepEqual(data.stateTexts, { r1: '站在窗前', r2: '蓝围巾' });
-        assert.ok(data.segments.every(s => s.spatialState === 'r1' && s.appearanceState === 'r2'));
+        assert.equal(Object.keys(data.stateTexts).length, 9);
+        assert.ok(data.segments.every(s => s.spatialState === 'r1' && data.stateTexts[s.appearanceState].includes('蓝围巾')));
         assert.ok(options.maxTokens > 4096);
         if (!data.tasks) {
             assert.ok(system.includes('CUSTOM_PLAN'));
+            assert.doesNotMatch(system, /"sprite"\s*:/);
+            assert.deepEqual(data.allowedKinds, { background: true, cg: true });
+            assert.ok(!Object.hasOwn(data.previous, 'sprite'));
             assert.equal(data.segments.length, 31);
             return JSON.stringify({ segments: data.segments.map(({ id }, i) => ({
                 id,
-                sprite: i < 8 ? { changed: true, actor: '林汐', expression: '表情' + i } : undefined,
+                sprite: { changed: i >= 8, actor: '误报角色', expression: '忽略' },
                 background: [0, 5, 8].includes(i) ? { changed: true, location: '房间' + i } : undefined,
                 cg: [11, 20].includes(i) ? { needed: true, moment: '画面' + i } : i === 12 ? { hold: true } : undefined,
                 emote: i === 3 ? 'heart' : undefined,
@@ -42,7 +45,12 @@ test('31 segments and 13 new images use one request per stage, including an exte
         for (const task of data.tasks) {
             assert.ok(data.segments.some(s => s.id === task.segmentId));
             assert.equal(task.targetModel, task.kind + '-model');
-            if (task.kind === 'sprite') assert.equal(data.priorSprites[task.priorSprite].tags, 'blue scarf');
+            if (task.kind === 'sprite') {
+                assert.equal(data.priorSprites[task.priorSprite].tags, 'blue scarf');
+                assert.equal(task.acceptedChange.actor, '林汐');
+                assert.equal(task.acceptedChange.outfit, '蓝围巾');
+                assert.ok(!('stateKey' in task.acceptedChange));
+            }
             if (task.kind === 'cg') assert.equal(task.camera, 'first-person');
         }
         return JSON.stringify({ tags: data.tasks.map(({ id }, i) => ({
@@ -95,6 +103,6 @@ test('truncated model output fails even if the partial JSON is parseable', async
         return Response.json({ choices: [{ finish_reason: 'length', message: { content: '{"tags":[]}' } }] });
     };
     const profile = { endpoint: 'https://test.invalid/v1', model: 'fixture' };
-    await assert.rejects(sideCompletion({}, profile, 'test', {}, null, { request, key: '' }), /长度上限/);
+    await assert.rejects(sideCompletion({ getRequestHeaders: () => ({}) }, profile, 'test', {}, null, { request, key: '' }), /长度上限/);
     assert.equal(calls, 1);
 });

@@ -4,7 +4,7 @@ const NOVEL_URL = 'https://image.novelai.net/ai/generate-image';
 export function isV5(model) { return /^nai-diffusion-5-(?:full|curated)$/.test(model); }
 export function isV4(model) { return /^nai-diffusion-4(?:-5)?-(?:full|curated)$/.test(model); }
 
-async function proxyRequest(context, target, key, body, signal, request, timeoutMs = 120000) {
+async function novelRequest(context, target, key, body, signal, request) {
     const query = body === undefined;
     const useProxy = Boolean(globalThis.__TAURITAVERN__ || globalThis.__TAURI_RUNNING__ || globalThis.__TAURI_INTERNALS__);
     const send = (url, viaProxy) => request(url, {
@@ -16,7 +16,7 @@ async function proxyRequest(context, target, key, body, signal, request, timeout
         },
         body: JSON.stringify(body),
         ...(query ? { cache: 'no-store', redirect: 'error' } : {}),
-        signal: AbortSignal.any([AbortSignal.timeout(query ? 15000 : timeoutMs), ...signal ? [signal] : []]),
+        signal: AbortSignal.any([AbortSignal.timeout(query ? 15000 : 120000), ...signal ? [signal] : []]),
         credentials: viaProxy ? 'same-origin' : 'omit',
     });
 
@@ -33,7 +33,7 @@ export async function novelBalance(context, key, signal, request = fetch) {
     if (!key?.trim()) throw new Error('请先填写 NovelAI Key。');
     let response, result;
     try {
-        response = await proxyRequest(context, 'https://image.novelai.net/user/subscription', key.trim(), undefined, signal, request);
+        response = await novelRequest(context, 'https://image.novelai.net/user/subscription', key.trim(), undefined, signal, request);
         if (response.ok) result = await response.json();
     } catch (error) {
         if (signal?.aborted) throw error;
@@ -56,20 +56,34 @@ export async function novelBalance(context, key, signal, request = fetch) {
 
 export async function sideCompletion(context, profile, system, data, signal, options = {}) {
     if (!profile || !profile.model?.trim()) throw new Error('请在「设置 → 副 API」保存并选用一个模型配置。');
+    // The Tavern OpenAI adapter appends /chat/completions to the configured base URL.
+    // Keep this call on the same-origin generation route even if the backend fails.
+    const endpoint = apiEndpoint(profile.endpoint).replace(/\/chat\/completions$/, '');
     const payload = {
+        type: 'quiet', chat_completion_source: 'openai', reverse_proxy: endpoint,
+        proxy_password: options.key ?? readKey(profile.id),
         model: profile.model.trim(), stream: false, temperature: 0.2, max_tokens: options.maxTokens || 4096,
         messages: [{ role: 'system', content: system }, { role: 'user', content: JSON.stringify(data) }],
     };
     let response;
     try {
-        response = await proxyRequest(context, apiEndpoint(profile.endpoint), options.key ?? readKey(profile.id), payload, signal, options.request ?? fetch, options.timeoutMs);
+        const request = options.request ?? fetch;
+        signal?.throwIfAborted();
+        response = await request('/api/backends/chat-completions/generate', {
+            method: 'POST', credentials: 'same-origin', redirect: 'error',
+            headers: context.getRequestHeaders(), body: JSON.stringify(payload),
+            signal: AbortSignal.any([AbortSignal.timeout(options.timeoutMs ?? 120000), ...signal ? [signal] : []]),
+        });
     } catch (error) {
         if (signal?.aborted) throw error;
         if (error.name === 'TimeoutError') throw new Error('副 API 等待超时。请检查模型速度或缩短正文。');
-        throw new Error('无法连接副 API，请检查地址、网络和宿主授权。');
+        throw new Error('无法通过酒馆后端调用副 API，请检查酒馆连接和网络。');
     }
-    if (!response.ok) throw new Error(`副 API 请求失败（HTTP ${response.status}）。请检查地址、模型、密钥和宿主授权。`);
-    const dataOut = await response.json();
+    if (!response.ok) throw new Error(`酒馆后端调用副 API 失败（HTTP ${response.status}）。请检查地址、模型、密钥和宿主授权。`);
+    const dataOut = await response.json().catch(() => null);
+    if (!dataOut || dataOut.error || String(dataOut.id || '').startsWith('tauritavern-error-')) {
+        throw new Error('酒馆后端未返回有效的副 API 响应，请检查地址、模型、密钥和后端日志。');
+    }
     const choice = dataOut?.choices?.[0];
     if (choice?.finish_reason === 'length' || choice?.finish_reason === 'max_tokens') {
         throw new Error('副 API 输出达到长度上限，请换用支持更长输出的模型或缩短正文后重试。');
@@ -195,7 +209,7 @@ export function v5Packet(body) { return novelPacket(body); }
 
 export async function generateNovelDirect(context, body, signal, request = fetch, key = readKey('novelai')) {
     if (!key) throw new Error('请先在「设置 → NovelAI」填写本机 NovelAI Key。');
-    const response = await proxyRequest(context, NOVEL_URL, key, novelPacket(body), signal, request);
+    const response = await novelRequest(context, NOVEL_URL, key, novelPacket(body), signal, request);
     if (!response.ok) {
         if ([401, 403].includes(response.status)) throw new Error('NovelAI 鉴权失败（HTTP 401/403）。请检查「设置 → NovelAI」中的 NovelAI Key 与订阅权限。');
         if (response.status === 402) throw new Error('NovelAI 余额或订阅不足（HTTP 402），请检查账户 Anlas。');

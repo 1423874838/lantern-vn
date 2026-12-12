@@ -1,5 +1,6 @@
-import { artworkFor, EMOTE_TYPES, FX_TYPES, isViewerName, KINDS, MOTION_TYPES, normalizeLabel, WEATHER_TYPES } from './story.js';
+import { artworkFor, EMOTE_TYPES, FX_TYPES, isViewerName, MOTION_TYPES, normalizeLabel, WEATHER_TYPES } from './story.js';
 import { composeBatchTagPrompt, composeDecisionPrompt, composeTagPrompt } from './preferences.js';
+import { spriteChanges, spriteStates } from './sprite-state.js';
 
 const text = (value, limit = 200) => typeof value === 'string' ? value.trim().slice(0, limit) : '';
 export const VISUAL_FIELDS = {
@@ -10,7 +11,11 @@ export const VISUAL_FIELDS = {
 export function describeVisual(kind, input) {
     const names = Object.keys(VISUAL_FIELDS[kind] || {});
     const visual = Object.fromEntries(names.map(key => [key, text(input?.[key], key === 'appearance' || key === 'layout' ? 400 : key === 'canonTag' ? 300 : 200)]));
-    if (kind === 'sprite' && visual.actor && names.slice(1).some(key => visual[key])) return visual;
+    if (kind === 'sprite' && visual.actor && names.slice(1).some(key => visual[key])) {
+        // Retain the complete per-person state for reuse, including changes past the display limits.
+        if (typeof input.stateKey === 'string') visual.stateKey = input.stateKey;
+        return visual;
+    }
     if (kind === 'background' && visual.location) return visual;
     return null;
 }
@@ -19,7 +24,8 @@ function visualSignature(kind, input) {
     const visual = describeVisual(kind, input);
     if (!visual) return '';
     const canonical = value => normalizeLabel(value).replace(/[,，、;；。]+/g, ',').replace(/\s+/g, ' ').replace(/\s*,\s*/g, ',').replace(/,$/, '');
-    return JSON.stringify([kind, ...Object.values(visual).map(canonical)]);
+    const { stateKey, ...fields } = visual;
+    return JSON.stringify([kind, ...Object.values(fields).map(canonical), ...(stateKey ? [stateKey] : [])]);
 }
 
 export function actorNamesMatch(left, right) {
@@ -28,10 +34,6 @@ export function actorNamesMatch(left, right) {
     if (!a || !b) return false;
     if (a === b) return true;
     return a.length >= 2 && b.length >= 2 && (a.includes(b) || b.includes(a));
-}
-
-export function normalizeSpriteAction(raw) {
-    return text(raw, 180);
 }
 
 export function matchFanwork(actor, roster = []) {
@@ -56,7 +58,12 @@ export function reuseCatalog(assets, ledger) {
 
 export function reusableAsset(item, catalog) {
     const match = visualSignature(item.kind, item.visual);
-    return match ? catalog.find(entry => entry.kind === item.kind && visualSignature(entry.kind, entry.visual) === match)?.id : undefined;
+    if (!match) return undefined;
+    const exact = catalog.find(entry => entry.kind === item.kind && visualSignature(entry.kind, entry.visual) === match);
+    if (exact || item.kind !== 'sprite' || !item.visual.stateKey) return exact?.id;
+    // Earlier releases and manually edited assets have only the visible fields.
+    const legacy = visualSignature('sprite', tagVisual(item.visual));
+    return catalog.find(entry => entry.kind === 'sprite' && !entry.visual.stateKey && visualSignature('sprite', entry.visual) === legacy)?.id;
 }
 
 export function parseJson(input) {
@@ -106,6 +113,11 @@ export function replySegments(frames, floor) {
             speaker: beat.speaker, viewerSpeaking: beat.role === 'player', inner: beat.role === 'inner',
             text: beat.text, frames: [beat.id], spatialState: spatial, appearanceState: appearance });
     }
+    // Only the previous narrative paragraph counts, not user messages or the choices screen.
+    const prior = groups.length && frames.findLast(frame => frame.message < floor && frame.sourceRole === 'actor');
+    if (prior) groups[0].previousState = {
+        actor: prior.actor, spatialState: prior.spatialState, appearanceState: prior.appearanceState,
+    };
     return groups;
 }
 
@@ -197,14 +209,65 @@ function orderedResults(rows, ids, label) {
     return ids.map(id => indexed.get(id));
 }
 
-export function validatePlan(raw, segments, previous, kinds, memory, viewer, { fanworkRoster = [], effectsOut = null, inputIds } = {}) {
+function spriteVisual(change, previous, memory, roster) {
+    const actor = change.actor;
+    const prior = previous.sprite?.[normalizeLabel(actor)];
+    const entry = matchFanwork(actor, roster);
+    const identity = [memory?.after, memory?.before].flatMap(book => book?.npcs || [])
+        .find(person => actorNamesMatch(person.name, actor));
+    return {
+        ...change,
+        canonTag: text(entry?.canonTag, 300) || prior?.canonTag || '',
+        appearance: text(entry?.traits || identity?.appearance, 400) || prior?.appearance || '',
+    };
+}
+
+// A manual studio request can target an unchanged character without consulting the director.
+export function studioSprite(segment, actor, previous, memory, viewer, roster) {
+    const states = spriteStates(segment, viewer);
+    const target = actor?.trim() || segment.actor;
+    if (isViewerName(target, viewer)) return null;
+    const current = states.get(normalizeLabel(target))
+        || [...states.values()].find(s => actorNamesMatch(s.actor, target))
+        || (!target && states.size === 1 ? states.values().next().value : null);
+    if (!current && !target) return null;
+    return { kind: 'sprite', visual: spriteVisual(current || { actor: target }, previous, memory, roster) };
+}
+
+function tagVisual(visual) {
+    const { stateKey, ...fields } = visual;
+    return fields;
+}
+
+function localSprites(segments, previous, memory, viewer, fanworkRoster) {
+    const changes = spriteChanges(segments, viewer);
+    const result = new Map();
+    for (const segment of segments) {
+        const changed = changes.get(segment.id);
+        if (!changed) continue;
+        result.set(segment.id, changed.map((change, n) => {
+            const visual = spriteVisual(change, previous, memory, fanworkRoster);
+            return {
+                id: segment.id + '-sprite' + (n ? '-' + (n + 1) : ''),
+                frame: segment.id, frames: [...segment.frames], kind: 'sprite',
+                signature: visualSignature('sprite', visual), visual,
+            };
+        }));
+    }
+    return result;
+}
+
+export function validatePlan(raw, segments, previous, kinds, memory, viewer, { fanworkRoster = [], effectsOut = null, inputIds, sprites } = {}) {
     const parsed = parseJson(raw);
     const rows = orderedResults(parsed?.segments, inputIds ?? segments.map(s => s.id), '逐段编排');
     const state = structuredClone(previous);
     const plan = [];
+    const local = sprites ?? (kinds.sprite ? localSprites(segments, previous, memory, viewer, fanworkRoster) : new Map());
     let activeCgItem = null;
     for (const [index, segment] of segments.entries()) {
         const row = rows[index];
+        // Stage effects and CG coverage control display only. They cannot veto a local change.
+        if (local.has(segment.id)) plan.push(...local.get(segment.id));
         if (effectsOut) {
             const effect = parseSegmentEffect(row, segment);
             if (effect) effectsOut[segment.id] = effect;
@@ -226,33 +289,13 @@ export function validatePlan(raw, segments, previous, kinds, memory, viewer, { f
             activeCgItem = null;
             if (!nsfwActive) state.activeNsfwPosition = '';
         }
-        for (const kind of Object.keys(KINDS)) {
+        for (const kind of ['background', 'cg']) {
             if (!kinds[kind]) continue;
             if (nsfwActive && kind !== 'cg') continue;
             const result = row[kind];
             if (kind === 'cg' ? result?.needed !== true : result?.changed !== true) continue;
             let visual, prior;
-            if (kind === 'sprite') {
-                const actor = text(result.actor, 80) || segment.actor;
-                if (isViewerName(actor, viewer)) continue;
-                const priorKey = Object.keys(state.sprite).find(key => actorNamesMatch(key, actor));
-                prior = priorKey ? state.sprite[priorKey] : null;
-                const canonicalActor = prior?.actor || actor;
-                const rosterEntry = matchFanwork(canonicalActor, fanworkRoster);
-                const identity = [memory?.after, memory?.before].flatMap(book => book?.npcs || [])
-                    .find(person => actorNamesMatch(person.name, canonicalActor))?.appearance;
-                const canonTag = text(rosterEntry?.canonTag || result.canonTag, 300) || prior?.canonTag || '';
-                const appearance = text(rosterEntry?.traits || identity || result.appearance, 400) || prior?.appearance || '';
-                const outfit = text(result.outfit) || prior?.outfit || '';
-                const action = normalizeSpriteAction(result.action || prior?.action);
-                visual = {
-                    actor: canonicalActor, canonTag, appearance,
-                    expression: text(result.expression) || prior?.expression || '',
-                    action,
-                    outfit,
-                };
-                if (!describeVisual(kind, visual)) continue;
-            } else if (kind === 'background') {
+            if (kind === 'background') {
                 prior = state.background;
                 const location = text(result.location) || prior?.location || '';
                 const sameLocation = normalizeLabel(location) === normalizeLabel(prior?.location);
@@ -297,22 +340,24 @@ function batchOptions(count, perItem) {
     return { maxTokens: Math.min(32768, Math.max(4096, 512 + count * perItem)), timeoutMs: 300000 };
 }
 
-export async function planReply(completion, segments, state, memory, kinds, signal, { guide, reusable = [], viewer = '', fanworkRoster = [], cardHints = [], worldInfo = null } = {}) {
+export async function planReply(completion, segments, state, memory, kinds, signal, { guide, reusable = [], viewer = '', fanworkRoster = [], cardHints = [], worldInfo = null, stageEffects = false } = {}) {
     signal?.throwIfAborted();
     const effects = {};
     if (!segments.length) return Object.assign([], { effects });
-    const actors = new Set(segments.map(segment => normalizeLabel(segment.actor)));
-    const reusableVisuals = reusable.filter(entry => entry.kind !== 'sprite' || actors.has(normalizeLabel(entry.visual.actor)))
+    const sprites = kinds.sprite ? localSprites(segments, state, memory, viewer, fanworkRoster) : new Map();
+    if (!kinds.background && !kinds.cg && !stageEffects) return Object.assign([...sprites.values()].flat(), { effects });
+    const reusableVisuals = reusable.filter(entry => entry.kind === 'background')
         .slice(0, 35).map(({ kind, visual }) => ({ kind, ...visual }));
     const packed = packSegments(segments);
+    const allowedKinds = { background: !!kinds.background, cg: !!kinds.cg };
     const result = await completion(composeDecisionPrompt(guide), {
-        allowedKinds: kinds, previous: { ...state, cg: state.cg.slice(-18) }, visualMemory: memory,
+        allowedKinds, previous: { background: state.background, cg: state.cg.slice(-18), activeNsfwPosition: state.activeNsfwPosition }, visualMemory: memory,
         worldInfo: worldInfo || undefined, cardHints: cardHints.slice(0, 8), fanworkRoster: fanworkRoster.slice(0, 24),
         viewer: { name: viewer }, reusableVisuals, ...packed,
     }, signal, batchOptions(segments.length, 160));
     signal?.throwIfAborted();
     const plan = validatePlan(result, segments, state, kinds, memory, viewer, {
-        fanworkRoster, effectsOut: effects, inputIds: packed.segments.map(row => row.id),
+        sprites, effectsOut: effects, inputIds: packed.segments.map(row => row.id),
     });
     plan.effects = effects;
     return plan;
@@ -343,7 +388,7 @@ export async function makeBatchTags(completion, requests, signal, {
             }
         }
         return {
-            id: 't' + (index + 1), kind: item.kind, targetModel: model, acceptedChange: item.visual,
+            id: 't' + (index + 1), kind: item.kind, targetModel: model, acceptedChange: tagVisual(item.visual),
             segmentId: segmentIds.get(segment.id), priorSprite: priorIds.get(prior?.id),
             camera: item.kind === 'cg' ? (item.visual.nsfwActive ? 'third-person-allowed' : 'first-person') : undefined,
         };
@@ -373,7 +418,7 @@ export async function makeTags(completion, template, item, segment, memory, sign
     const raw = await completion(composeTagPrompt(template, guide, item.kind), {
         kind: item.kind,
         targetModel: model || undefined,
-        acceptedChange: item.visual,
+        acceptedChange: tagVisual(item.visual),
         fanworkMatch: fanworkMatch || undefined,
         fanworkRoster: item.kind === 'cg' ? fanworkRoster.slice(0, 24) : undefined,
         cardHints: item.kind !== 'background' ? cardHints.slice(0, 8) : undefined,
@@ -435,7 +480,9 @@ export function effectiveCues(frames, cursor, ledger) {
             if (!asset) continue;
             for (const id of item.kind === 'cg' ? item.frames : [item.frame]) {
                 if (!marks.has(id)) marks.set(id, {});
-                marks.get(id)[item.kind] = item.kind === 'sprite' ? { id: asset, actor: item.visual.actor } : asset;
+                const mark = marks.get(id);
+                if (item.kind === 'sprite') (mark.sprites ??= []).push({ id: asset, actor: item.visual.actor });
+                else mark[item.kind] = asset;
             }
         }
         if (job.effects && typeof job.effects === 'object') {
@@ -471,11 +518,11 @@ export function effectiveCues(frames, cursor, ledger) {
         if (frame.role === 'actor' && frame.speaker && !hasSeen(frame.speaker) && !isExited(frame.speaker)) {
             seenPresence.push(frame.speaker);
         }
-        if (cue?.sprite) {
-            const key = normalizeLabel(cue.sprite.actor || frame.actor);
+        for (const sprite of cue?.sprites || []) {
+            const key = normalizeLabel(sprite.actor || frame.actor);
             if (!isExited(key)) {
                 if (!hasSeen(key)) seenPresence.push(key);
-                if (!sprites.has(key)) sprites.set(key, cue.sprite.id);
+                if (!sprites.has(key)) sprites.set(key, sprite.id);
             }
         }
     }

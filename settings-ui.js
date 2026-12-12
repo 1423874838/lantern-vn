@@ -340,7 +340,7 @@ export function showSettings(container, theater, selected = 'general') {
         const model = add('模型 ID', 'text', existing?.model, { maxLength: 160, required: true });
         const key = add('API Key', 'password', existing ? readKey(existing.id) : '', { maxLength: 1000, autocomplete: 'off' });
         const remember = add('在当前设备记住副 API Key', 'checkbox', existing && remembersKey(existing.id));
-        help('副 API 接收清理后的剧情和选定的视觉资料。只在测试或编排时发出请求，密钥不会存进酒馆设置。');
+        help('连接测试、编排和 Tag 生成均由酒馆后端转发。请填写后端能访问的 OpenAI 兼容地址。请求失败时不会从前端直连。密钥随请求交给酒馆后端，不写入酒馆设置。');
         action('测试连接', async () => {
             if (!form.reportValidity()) return;
             try {
@@ -418,7 +418,7 @@ export function showSettings(container, theater, selected = 'general') {
         const decision = add('副 API · 整条编排指导词', 'textarea', prefs.directorGuide, { rows: 8, required: true, maxLength: 10000 });
         const common = add('副 API · 三类生图共用写法', 'textarea', prefs.tagGuide, { rows: 6, required: true, maxLength: 10000 });
         const prompts = Object.fromEntries(Object.entries(KINDS).map(([kind, label]) => [kind, add(`${label}提示词`, 'textarea', prefs.templates[kind], { rows: 7, required: true, maxLength: 10000 })]));
-        help('每条回复只编排一次。需要新图时，再一次生成全部 Tag。批量预览展示三类模板，实际只发送本次用到的模板。手动重写单张图的 Tag 时使用对应的单图提示词。');
+        help('插件逐人比较相邻段落的「角色空间状态」和「状态与衣着」。首次出现状态或任一项改变时触发立绘差分，跳过玩家。编排指导词只负责背景、CG 和舞台演出。需要新图时，一次生成全部 Tag。批量预览展示三类模板，实际只发送本次用到的模板。');
         const preview = node('details');
         preview.className = 'lv-advanced lv-prompt-preview';
         preview.append(node('summary', '预览发给副 API 的系统提示词'));
