@@ -1,5 +1,5 @@
 import { KINDS, MODELS } from './story.js';
-import { apiEndpoint, composeDecisionPrompt, composeTagPrompt, DEFAULT_TEMPLATES, DIRECTOR_GUIDE, filterText, readKey, remembersKey, SAMPLERS, saveKey, SCHEDULES, TAG_WRITING_GUIDE, validateRegex } from './preferences.js';
+import { apiEndpoint, composeDecisionPrompt, composeTagPrompt, DEFAULT_TEMPLATES, DIRECTOR_GUIDE, filterText, readKey, remembersKey, SAMPLERS, saveKey, SCHEDULES, TAG_WRITING_GUIDE, TYPEWRITER_SPEEDS, validateRegex } from './preferences.js';
 import { isV5 } from './providers.js';
 
 const sections = { general: '演出', regex: '正则', novel: 'NovelAI', api: '副 API', templates: '生图提示词' };
@@ -71,14 +71,22 @@ export function showSettings(container, theater, selected = 'general') {
     }
 
     if (selected === 'general') {
+        const typewriter = add('打字机文字速度', 'select', String(prefs.typewriterSpeed), { options: TYPEWRITER_SPEEDS });
+        const stageEffects = add('启用 Galgame 演出特效（转场、震动、闪光、立绘动作与情绪气泡）', 'checkbox', prefs.stageEffects);
+        const ambientParticles = add('启用环境氛围粒子（雨丝、飘雪、落樱、萤火、光尘）', 'checkbox', prefs.ambientParticles);
+        const autoInferEffects = add('自动从台词与场景推断轻量演出与天气', 'checkbox', prefs.autoInferEffects);
         const auto = add('自动编排新回复并生图', 'checkbox', prefs.auto);
         const useBook = add('读取柏宝书的人物和场景资料', 'checkbox', prefs.useBook);
         const speed = add('自动播放基础停留时间（毫秒）', 'number', prefs.autoplayMs, { min: 500, max: 10000, step: 100, required: true });
         const kindFields = Object.fromEntries(Object.entries(KINDS).map(([key, label]) => [key, add(`编排时生成${label}`, 'checkbox', prefs.kinds[key])]));
-        help('自动编排只处理剧场打开后收到的完整回复。手动编排处理当前回复。发生变化的项目才请求生图，可能消耗 Anlas。');
+        help('自动编排只处理剧场打开后收到的完整回复。手动编排处理当前回复。发生变化的项目才请求生图，可能消耗 Anlas。桌面快捷键：Space/→ 推进、← 回退、A 自动、按住 Ctrl 快进、H 隐藏界面。');
         action('编排当前回复', () => void theater.directReply({ manual: true })).disabled = theater.demo;
         action('取消当前编排', () => theater.directionRequest?.abort());
         save(next => {
+            next.typewriterSpeed = Number(typewriter.value);
+            next.stageEffects = stageEffects.checked;
+            next.ambientParticles = ambientParticles.checked;
+            next.autoInferEffects = autoInferEffects.checked;
             next.auto = auto.checked;
             next.useBook = useBook.checked;
             next.autoplayMs = speed.valueAsNumber;
@@ -140,8 +148,9 @@ export function showSettings(container, theater, selected = 'general') {
         const options = prefs.novel;
         const positive = add('固定正面提示词', 'textarea', options.positive, { rows: 3, maxLength: 2500 });
         const negative = add('固定负面提示词', 'textarea', options.negative, { rows: 3, maxLength: 2500 });
-        const model = add('背景和 CG 默认模型', 'select', options.model, { options: MODELS });
         const spriteModel = add('立绘模型（V5 原生透明底）', 'select', options.spriteModel, { options: Object.fromEntries(Object.entries(MODELS).filter(([id]) => isV5(id))) });
+        const cgModel = add('角色 CG 模型（默认 V5）', 'select', options.cgModel, { options: MODELS });
+        const backgroundModel = add('场景背景模型（默认 V4）', 'select', options.backgroundModel, { options: MODELS });
         const sampler = add('采样器', 'select', options.sampler, { options: SAMPLERS });
         const scheduler = add('噪声调度（V5 固定 Karras）', 'select', options.scheduler, { options: Object.fromEntries(SCHEDULES.map(id => [id, id])) });
         const steps = add('步数', 'number', options.steps, { min: 1, max: 50, required: true });
@@ -150,13 +159,19 @@ export function showSettings(container, theater, selected = 'general') {
             add(`${label}${axis}度`, 'number', options.sizes[kind][i], { min: 64, max: 2048, step: 64, required: true }))]));
         const key = add('NovelAI V5 Key', 'password', readKey('novelai'), { maxLength: 500, autocomplete: 'off' });
         const remember = add('在当前设备记住 NovelAI Key', 'checkbox', remembersKey('novelai'));
-        help('V5 通过酒馆代理连接 NovelAI。V4.5 及以下使用酒馆内置图像生成的密钥。未勾选记住时，V5 Key 仅在当前会话可用。');
+        help('立绘与角色 CG 默认使用 V5（通过酒馆代理并使用此页填写的 NovelAI Key）；场景背景默认使用 V4（沿用酒馆内置图像生成的密钥）。未勾选记住时，V5 Key 仅在当前会话可用。');
         save(next => {
             const dimensions = Object.fromEntries(Object.entries(sizes).map(([kind, fields]) => [kind, fields.map(field => field.valueAsNumber)]));
             for (const [kind, [width, height]] of Object.entries(dimensions)) if (width * height > 3145728) throw new Error(`${KINDS[kind]}的总像素不能超过 3,145,728。`);
             saveKey('novelai', key.value.trim(), remember.checked);
-            next.novel = { positive: positive.value.trim(), negative: negative.value.trim(), model: model.value, spriteModel: spriteModel.value,
-                sampler: sampler.value, scheduler: scheduler.value, steps: steps.valueAsNumber, scale: scale.valueAsNumber, sizes: dimensions };
+            next.novel = {
+                positive: positive.value.trim(), negative: negative.value.trim(),
+                model: backgroundModel.value,
+                spriteModel: spriteModel.value,
+                cgModel: cgModel.value,
+                backgroundModel: backgroundModel.value,
+                sampler: sampler.value, scheduler: scheduler.value, steps: steps.valueAsNumber, scale: scale.valueAsNumber, sizes: dimensions,
+            };
         });
     } else if (selected === 'api') {
         const active = prefs.profiles.find(profile => profile.id === prefs.activeProfile);
@@ -195,6 +210,57 @@ export function showSettings(container, theater, selected = 'general') {
             next.activeProfile = id;
         });
     } else {
+        const rosterDrafts = structuredClone(prefs.fanworkRoster || []);
+        const rosterBox = node('details');
+        rosterBox.className = 'lv-advanced';
+        rosterBox.open = rosterDrafts.length > 0;
+        rosterBox.append(node('summary', `同人角色标签词典（已配置 ${rosterDrafts.length} 名）`));
+        const rosterList = node('div');
+        rosterList.className = 'lv-roster-list';
+        const renderRoster = () => {
+            rosterBox.querySelector('summary').textContent = `同人角色标签词典（已配置 ${rosterDrafts.length} 名）`;
+            rosterList.replaceChildren(...rosterDrafts.map((entry, index) => {
+                const card = node('div');
+                card.className = 'lv-roster-row';
+                const field = (labelText, value, prop, placeholder, maxLength = 300) => {
+                    const wrap = node('label');
+                    wrap.className = 'lv-field';
+                    const input = node('input');
+                    input.value = value || '';
+                    input.placeholder = placeholder;
+                    input.maxLength = maxLength;
+                    input.oninput = () => { entry[prop] = input.value; };
+                    wrap.append(node('span', labelText), input);
+                    return wrap;
+                };
+                const remove = node('button', '移除角色');
+                remove.type = 'button';
+                remove.onclick = () => { rosterDrafts.splice(index, 1); renderRoster(); };
+                card.append(
+                    field('角色名（与剧情/酒馆一致）', entry.name, 'name', '例如 千早爱音', 80),
+                    field('Danbooru 角色与作品标签（空格分隔）', entry.canonTag, 'canonTag', '例如 chihaya anon, bang dream! it\'s mygo!!!!!', 300),
+                    field('外貌与防混淆补强（可选）', entry.traits, 'traits', '例如 pink hair, long hair, grey eyes, hairclip', 400),
+                    field('AU 换装时排除的原默认服（可选）', entry.defaultOutfitExclude, 'defaultOutfitExclude', '例如 school uniform, blazer, plaid skirt', 300),
+                    remove,
+                );
+                return card;
+            }));
+        };
+        renderRoster();
+        const addRosterBtn = node('button', '添加同人角色映射');
+        addRosterBtn.type = 'button';
+        addRosterBtn.onclick = () => {
+            if (rosterDrafts.length >= 40) return;
+            rosterDrafts.push({ name: '', canonTag: '', traits: '', defaultOutfitExclude: '' });
+            rosterBox.open = true;
+            renderRoster();
+            rosterList.lastElementChild?.querySelector('input')?.focus();
+        };
+        const rosterHelp = node('p', '优先匹配此处登记的同人角色 Danbooru 标签（建议使用空格分隔以适配 V5），编排立绘与 CG 时自动注入，防止冷门或换装角色走形。');
+        rosterHelp.className = 'lv-help';
+        rosterBox.append(rosterHelp, rosterList, addRosterBtn);
+        form.append(rosterBox);
+
         const decision = add('副 API · 逐段判定指导词', 'textarea', prefs.directorGuide, { rows: 8, required: true, maxLength: 10000 });
         const common = add('副 API · 三类生图共用写法', 'textarea', prefs.tagGuide, { rows: 6, required: true, maxLength: 10000 });
         const prompts = Object.fromEntries(Object.entries(KINDS).map(([kind, label]) => [kind, add(`${label}提示词`, 'textarea', prefs.templates[kind], { rows: 7, required: true, maxLength: 10000 })]));
@@ -225,6 +291,14 @@ export function showSettings(container, theater, selected = 'general') {
             refresh();
         });
         save(next => {
+            next.fanworkRoster = rosterDrafts
+                .filter(entry => entry.name.trim())
+                .map(entry => ({
+                    name: entry.name.trim().slice(0, 80),
+                    canonTag: entry.canonTag.trim().slice(0, 300),
+                    traits: entry.traits.trim().slice(0, 400),
+                    defaultOutfitExclude: entry.defaultOutfitExclude.trim().slice(0, 300),
+                }));
             next.directorGuide = decision.value.trim() || DIRECTOR_GUIDE;
             next.tagGuide = common.value.trim() || TAG_WRITING_GUIDE;
             next.templates = Object.fromEntries(Object.entries(prompts).map(([kind, field]) => [kind, field.value.trim() || DEFAULT_TEMPLATES[kind]]));

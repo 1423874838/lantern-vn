@@ -7,12 +7,18 @@ export const MODELS = {
     'nai-diffusion-4-5-full': 'Anime V4.5 Full',
     'nai-diffusion-4-5-curated': 'Anime V4.5 Curated',
     'nai-diffusion-4-full': 'Anime V4 Full',
+    'nai-diffusion-4-curated': 'Anime V4 Curated',
     'nai-diffusion-3': 'Anime V3',
 };
 export const SIZE = IMAGE_SIZES;
 export const DEMO_ACTOR = '林汐';
 
-const cuePattern = /\[\[(bg|background|sprite|cg)\s*:\s*([^\]\r\n]{1,100})\]\]/gi;
+export const FX_TYPES = new Set(['shake', 'heavy-shake', 'flash', 'red-flash', 'fade', 'sepia', 'mono', 'blur', 'heartbeat']);
+export const WEATHER_TYPES = new Set(['rain', 'snow', 'petals', 'fireflies', 'dust']);
+export const MOTION_TYPES = new Set(['jump', 'shake', 'nod', 'shiver', 'lean', 'slump', 'bounce', 'enter-left', 'enter-right']);
+export const EMOTE_TYPES = new Set(['shock', 'heart', 'sweat', 'anger', 'question', 'sparkle', 'music', 'ellipsis']);
+
+const cuePattern = /\[\[(bg|background|sprite|cg|fx|weather|motion|emote)\s*:\s*([^\]\r\n]{1,100})\]\]/gi;
 const spokenBlock = /<([\p{L}\p{N}_][\p{L}\p{M}\p{N}_ .·'’\-]{0,63}|\{\{\s*user\s*\}\})\s*>([\s\S]*?)\\?<\/\1\s*>/giu;
 const controls = /<(details|think|analysis|ta_time|bbs_start|bbs_end|bbi_image|ournotes)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
 const markupNames = new Set(['a', 'b', 'blockquote', 'body', 'code', 'div', 'em', 'h1', 'h2', 'h3', 'h4', 'i', 'li', 'main',
@@ -95,6 +101,17 @@ export function normalizeLabel(name) {
     return String(name ?? '').normalize('NFKC').trim().toLowerCase();
 }
 
+function parseTargetedCue(value, allowedSet) {
+    if (!value) return null;
+    if (value.includes('/')) {
+        const [actor, action] = value.split(/\/(.*)/s, 2);
+        const cleanAction = normalizeLabel(action);
+        return allowedSet.has(cleanAction) ? { actor: actor.trim(), type: cleanAction } : null;
+    }
+    const clean = normalizeLabel(value);
+    return allowedSet.has(clean) ? { actor: '', type: clean } : null;
+}
+
 export function buildStory(messages, otherActors = [], viewer = '') {
     const frames = [];
     const repeats = new Map();
@@ -104,6 +121,8 @@ export function buildStory(messages, otherActors = [], viewer = '') {
     let background;
     let sprite;
     let spriteActor = '';
+    let weather = null;
+    let screenFilter = null;
     for (const [message, source] of messages.entries()) {
         if (!source || source.is_system || typeof source.mes !== 'string') continue;
         const key = messageKey(source);
@@ -115,6 +134,9 @@ export function buildStory(messages, otherActors = [], viewer = '') {
         let segmentOffset = 0;
         let end = 0;
         let cg;
+        let pendingFx = null;
+        let pendingMotion = null;
+        let pendingEmote = null;
         let hasVisualCue = false;
         function push(segment) {
             for (const block of dialogueBlocks(clearFormatting(segment))) {
@@ -134,7 +156,12 @@ export function buildStory(messages, otherActors = [], viewer = '') {
                         speaker: kind === 'inner' ? '' : name, role: kind, sourceRole: role, actor: recentSpeaker,
                         text: beat.replace(/\*\*([^*]+)\*\*|__([^_]+)__/g, '$1$2'),
                         background, sprite, cg,
+                        weather, screenFilter,
+                        fx: pendingFx, motion: pendingMotion, emote: pendingEmote,
                     });
+                    pendingFx = null;
+                    pendingMotion = null;
+                    pendingEmote = null;
                 }
                 if (beats.length) segmentOffset += beats.at(-1).segment + 1;
             }
@@ -146,14 +173,26 @@ export function buildStory(messages, otherActors = [], viewer = '') {
             hasVisualCue = true;
             const kind = match[1].toLowerCase();
             const value = match[2].trim();
-            const key = normalizeLabel(value);
-            const cue = ['none', 'off', '无'].includes(key) ? null : value;
+            const norm = normalizeLabel(value);
+            const clear = ['none', 'off', '无', 'clear'].includes(norm);
+            const cue = clear ? null : value;
             if (kind === 'sprite') {
                 sprite = cue;
                 spriteActor = cue?.includes('/') ? normalizeLabel(cue.split('/')[0]) : '';
-            }
-            else if (kind === 'cg') cg = cue;
-            else background = cue;
+            } else if (kind === 'cg') cg = cue;
+            else if (kind === 'bg' || kind === 'background') background = cue;
+            else if (kind === 'weather') weather = clear ? null : WEATHER_TYPES.has(norm) ? norm : weather;
+            else if (kind === 'fx') {
+                if (clear) {
+                    screenFilter = null;
+                    pendingFx = null;
+                } else if (['sepia', 'mono', 'blur'].includes(norm)) {
+                    screenFilter = norm;
+                } else if (FX_TYPES.has(norm)) {
+                    pendingFx = norm;
+                }
+            } else if (kind === 'motion') pendingMotion = clear ? null : parseTargetedCue(value, MOTION_TYPES);
+            else if (kind === 'emote') pendingEmote = clear ? null : parseTargetedCue(value, EMOTE_TYPES);
         }
         push(text.slice(end));
         if (!part && hasVisualCue) push('（场景切换）');
@@ -180,6 +219,12 @@ export function artworkFor(frame, room, assets, directed = {}) {
     };
 }
 
+export function sanitizeNaiPrompt(input) {
+    if (typeof input !== 'string') return '';
+    // Prevent NAI V5 weight parser corruption from bare trailing numbers.
+    return input.trim().replace(/(?:,\s*|\s+)\d+(?:\.\d+)?$/u, '').trim();
+}
+
 export function buildImageRequest(values, settings = {}) {
     const { kind, model, prompt, appearance, negative } = values;
     if (!Object.hasOwn(KINDS, kind) || !Object.hasOwn(MODELS, model)) throw new Error('请选择有效的素材类型和模型。');
@@ -188,7 +233,7 @@ export function buildImageRequest(values, settings = {}) {
     const hints = {
         sprite: ['solo, visual novel character sprite',
             transparent ? 'transparent background, has alpha, no floor, no cast shadow' : 'simple background'],
-        background: ['visual novel background, scenery, no humans'],
+        background: ['visual novel background, scenery, detailed background, no humans'],
         cg: ['visual novel cg, pov, first-person perspective'],
     };
     const [width, height] = settings.sizes?.[kind] ?? SIZE[kind];
@@ -199,11 +244,16 @@ export function buildImageRequest(values, settings = {}) {
     if (!Number.isInteger(seed) || seed < 0 || seed > 4294967295) throw new Error('种子必须是 0 到 4294967295 的整数。');
     const fixed = settings.positive?.trim();
     const base = kind === 'cg' ? [...hints.cg, fixed] : [fixed, ...hints[kind]];
+    const positiveJoined = [...base, kind !== 'background' && appearance?.trim(), prompt.trim()].filter(Boolean).join(', ');
+    const negativeJoined = [
+        settings.negative?.trim() ?? 'lowres, worst quality, bad quality, text, watermark, logo, signature, speech bubble, comic, 4koma',
+        kind === 'background' && 'person, people, character, silhouette, crowd, 1girl, 1boy',
+        kind === 'cg' && 'third-person view, over-the-shoulder shot, reflection of the viewpoint character, 2koma, 4koma, multi-panel',
+        negative?.trim(),
+    ].filter(Boolean).join(', ');
     return {
-        prompt: [...base, kind !== 'background' && appearance?.trim(), prompt.trim()].filter(Boolean).join(', '),
-        negative_prompt: [settings.negative?.trim() ?? 'text, watermark, logo', kind === 'background' && 'person, people, character',
-            kind === 'cg' && 'third-person view, over-the-shoulder shot, reflection of the viewpoint character',
-            negative?.trim()].filter(Boolean).join(', '),
+        prompt: sanitizeNaiPrompt(positiveJoined),
+        negative_prompt: sanitizeNaiPrompt(negativeJoined),
         model, width, height, seed, transparent, scale: settings.scale ?? 5, steps: settings.steps ?? 28,
         sampler: Object.hasOwn(SAMPLERS, settings.sampler) ? settings.sampler : 'k_euler_ancestral',
         scheduler: model.startsWith('nai-diffusion-5-') ? 'karras' : SCHEDULES.includes(settings.scheduler) ? settings.scheduler : 'karras',

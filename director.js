@@ -1,15 +1,15 @@
-import { artworkFor, isViewerName, KINDS, normalizeLabel } from './story.js';
+import { artworkFor, EMOTE_TYPES, FX_TYPES, isViewerName, KINDS, MOTION_TYPES, normalizeLabel, WEATHER_TYPES } from './story.js';
 import { composeDecisionPrompt, composeTagPrompt } from './preferences.js';
 
 const text = (value, limit = 200) => typeof value === 'string' ? value.trim().slice(0, limit) : '';
 export const VISUAL_FIELDS = {
-    sprite: { actor: '角色名', appearance: '固定外貌', outfit: '服装', expression: '表情', action: '动作或姿态' },
+    sprite: { actor: '角色名', canonTag: '同人角色/作品标签（可选）', appearance: '固定外貌', outfit: '服装', expression: '表情', action: '动作或姿态' },
     background: { location: '场景名', layout: '布局和地标', lighting: '时间、天气与光线' },
 };
 
 export function describeVisual(kind, input) {
     const names = Object.keys(VISUAL_FIELDS[kind] || {});
-    const visual = Object.fromEntries(names.map(key => [key, text(input?.[key], key === 'appearance' || key === 'layout' ? 400 : 200)]));
+    const visual = Object.fromEntries(names.map(key => [key, text(input?.[key], key === 'appearance' || key === 'layout' ? 400 : key === 'canonTag' ? 300 : 200)]));
     if (kind === 'sprite' && visual.actor && names.slice(1).some(key => visual[key])) return visual;
     if (kind === 'background' && visual.location) return visual;
     return null;
@@ -20,6 +20,17 @@ function visualSignature(kind, input) {
     if (!visual) return '';
     const canonical = value => normalizeLabel(value).replace(/[,，、;；。]+/g, ',').replace(/\s+/g, ' ').replace(/\s*,\s*/g, ',').replace(/,$/, '');
     return JSON.stringify([kind, ...Object.values(visual).map(canonical)]);
+}
+
+export function matchFanwork(actor, roster = []) {
+    const target = normalizeLabel(actor);
+    if (!target || !Array.isArray(roster) || !roster.length) return null;
+    return roster.find(entry => normalizeLabel(entry?.name) === target)
+        || roster.find(entry => {
+            const name = normalizeLabel(entry?.name);
+            return name && name.length >= 2 && (target.includes(name) || name.includes(target));
+        })
+        || null;
 }
 
 export function reuseCatalog(assets, ledger) {
@@ -106,7 +117,21 @@ function applyState(state, item) {
     else state.cg.push(item.signature);
 }
 
-export function validatePlan(raw, segments, previous, kinds, memory, viewer) {
+function parseSegmentEffect(row, segment) {
+    const effect = {};
+    const fx = normalizeLabel(row?.fx);
+    if (FX_TYPES.has(fx)) effect.fx = fx;
+    const weather = normalizeLabel(row?.weather);
+    if (weather === 'none' || weather === 'off' || weather === '无') effect.weather = null;
+    else if (WEATHER_TYPES.has(weather)) effect.weather = weather;
+    const motion = normalizeLabel(row?.motion);
+    if (MOTION_TYPES.has(motion)) effect.motion = { actor: segment.actor || '', type: motion };
+    const emote = normalizeLabel(row?.emote);
+    if (EMOTE_TYPES.has(emote)) effect.emote = { actor: segment.actor || '', type: emote };
+    return Object.keys(effect).length ? effect : null;
+}
+
+export function validatePlan(raw, segments, previous, kinds, memory, viewer, { fanworkRoster = [], effectsOut = null } = {}) {
     const parsed = parseJson(raw);
     if (!Array.isArray(parsed?.segments)) throw new Error('副 API 未返回逐段演出判定。');
     const rows = new Map(parsed.segments.filter(row => row && typeof row.id === 'string').map(row => [row.id, row]));
@@ -115,6 +140,10 @@ export function validatePlan(raw, segments, previous, kinds, memory, viewer) {
     const plan = [];
     for (const segment of segments) {
         const row = rows.get(segment.id);
+        if (effectsOut) {
+            const effect = parseSegmentEffect(row, segment);
+            if (effect) effectsOut[segment.id] = effect;
+        }
         for (const kind of Object.keys(KINDS)) {
             if (!kinds[kind]) continue;
             const result = row[kind];
@@ -124,11 +153,17 @@ export function validatePlan(raw, segments, previous, kinds, memory, viewer) {
                 const actor = text(result.actor, 80) || segment.actor;
                 if (isViewerName(actor, viewer)) continue;
                 prior = Object.hasOwn(state.sprite, normalizeLabel(actor)) ? state.sprite[normalizeLabel(actor)] : null;
+                const rosterEntry = matchFanwork(actor, fanworkRoster);
                 const identity = [memory?.after, memory?.before].flatMap(book => book?.npcs || [])
                     .find(person => normalizeLabel(person.name) === normalizeLabel(actor))?.appearance;
-                visual = { actor, appearance: text(identity || result.appearance, 400) || prior?.appearance || '',
-                    expression: text(result.expression) || prior?.expression || '', action: text(result.action) || prior?.action || '',
-                    outfit: text(result.outfit) || prior?.outfit || '' };
+                const canonTag = text(rosterEntry?.canonTag || result.canonTag, 300) || prior?.canonTag || '';
+                const appearance = text(rosterEntry?.traits || identity || result.appearance, 400) || prior?.appearance || '';
+                visual = {
+                    actor, canonTag, appearance,
+                    expression: text(result.expression) || prior?.expression || '',
+                    action: text(result.action) || prior?.action || '',
+                    outfit: text(result.outfit) || prior?.outfit || '',
+                };
                 if (!describeVisual(kind, visual)) continue;
             } else if (kind === 'background') {
                 prior = state.background;
@@ -151,8 +186,9 @@ export function validatePlan(raw, segments, previous, kinds, memory, viewer) {
     return plan;
 }
 
-export async function planReply(completion, segments, state, memory, kinds, signal, { guide, reusable = [], viewer = '' } = {}) {
+export async function planReply(completion, segments, state, memory, kinds, signal, { guide, reusable = [], viewer = '', fanworkRoster = [], cardHints = [] } = {}) {
     const plan = [];
+    const effects = {};
     const working = structuredClone(state);
     for (let i = 0; i < segments.length; i += 12) {
         signal?.throwIfAborted();
@@ -161,21 +197,34 @@ export async function planReply(completion, segments, state, memory, kinds, sign
         const reusableVisuals = reusable.filter(entry => entry.kind !== 'sprite' || actors.has(normalizeLabel(entry.visual.actor)))
             .slice(0, 35).map(({ kind, visual }) => ({ kind, ...visual }));
         const result = await completion(composeDecisionPrompt(guide), {
-            allowedKinds: kinds, previous: { ...working, cg: working.cg.slice(-18) }, visualMemory: memory, viewer: { name: viewer },
+            allowedKinds: kinds, previous: { ...working, cg: working.cg.slice(-18) }, visualMemory: memory,
+            cardHints: cardHints.slice(0, 8),
+            fanworkRoster: fanworkRoster.slice(0, 24),
+            viewer: { name: viewer },
             reusableVisuals,
             segments: batch.map(segment => ({ id: segment.id, actor: segment.actor, speaker: segment.speaker,
                 viewerSpeaking: segment.viewerSpeaking, inner: segment.inner, text: segment.text.slice(0, 2200) })),
         }, signal, { maxTokens: 4200 });
-        const approved = validatePlan(result, batch, working, kinds, memory, viewer);
+        const approved = validatePlan(result, batch, working, kinds, memory, viewer, { fanworkRoster, effectsOut: effects });
         for (const item of approved) applyState(working, item);
         plan.push(...approved);
     }
+    plan.effects = effects;
     return plan;
 }
 
-export async function makeTags(completion, template, item, segment, memory, signal, priorSprite = null, guide, viewer = '') {
+export async function makeTags(completion, template, item, segment, memory, signal, priorSprite = null, guide, viewer = '', options = {}) {
+    const { fanworkRoster = [], cardHints = [], model = '' } = options;
+    const fanworkMatch = item.kind === 'sprite' ? matchFanwork(item.visual?.actor, fanworkRoster) : null;
     const raw = await completion(composeTagPrompt(template, guide, item.kind), {
-        kind: item.kind, acceptedChange: item.visual, visualMemory: memory, priorSprite,
+        kind: item.kind,
+        targetModel: model || undefined,
+        acceptedChange: item.visual,
+        fanworkMatch: fanworkMatch || undefined,
+        fanworkRoster: item.kind === 'cg' ? fanworkRoster.slice(0, 24) : undefined,
+        cardHints: item.kind !== 'background' ? cardHints.slice(0, 8) : undefined,
+        visualMemory: memory,
+        priorSprite,
         viewer: { name: viewer, camera: item.kind === 'cg' ? 'first-person' : undefined },
         text: segment.text.slice(0, 2800),
     }, signal);
@@ -204,28 +253,49 @@ export function previousSpriteId(frames, item, room) {
 
 export function effectiveCues(frames, cursor, ledger) {
     const marks = new Map();
-    for (const job of Object.values(ledger || {})) for (const item of job.plan) {
-        const asset = job.done?.[item.id];
-        if (!asset) continue;
-        for (const id of item.kind === 'cg' ? item.frames : [item.frame]) {
-            if (!marks.has(id)) marks.set(id, {});
-            marks.get(id)[item.kind] = item.kind === 'sprite' ? { id: asset, actor: item.visual.actor } : asset;
+    const effectMarks = new Map();
+    for (const job of Object.values(ledger || {})) {
+        for (const item of job.plan) {
+            const asset = job.done?.[item.id];
+            if (!asset) continue;
+            for (const id of item.kind === 'cg' ? item.frames : [item.frame]) {
+                if (!marks.has(id)) marks.set(id, {});
+                marks.get(id)[item.kind] = item.kind === 'sprite' ? { id: asset, actor: item.visual.actor } : asset;
+            }
+        }
+        if (job.effects && typeof job.effects === 'object') {
+            for (const [id, fxObj] of Object.entries(job.effects)) {
+                if (fxObj && typeof fxObj === 'object') effectMarks.set(id, fxObj);
+            }
         }
     }
-    let background, cg;
+    let background, cg, weather;
+    let hasWeather = false;
     const actor = frames[cursor]?.actor;
     const sprites = new Map();
+    const currentEffects = frames[cursor] ? effectMarks.get(frames[cursor].id) : null;
     for (let index = cursor; index >= 0; index--) {
         const frame = frames[index];
         const cue = marks.get(frame.id);
+        const eff = effectMarks.get(frame.id);
         if (index === cursor) cg = cue?.cg;
         if (!background) background = cue?.background;
+        if (!hasWeather && eff && Object.hasOwn(eff, 'weather')) {
+            weather = eff.weather;
+            hasWeather = true;
+        }
         if (cue?.sprite) {
             const key = normalizeLabel(cue.sprite.actor || frame.actor);
             if (!sprites.has(key)) sprites.set(key, cue.sprite.id);
         }
     }
-    return { background, sprite: sprites.get(normalizeLabel(actor)), sprites, cg };
+    return {
+        background, sprite: sprites.get(normalizeLabel(actor)), sprites, cg,
+        weather: hasWeather ? weather : undefined,
+        fx: currentEffects?.fx,
+        motion: currentEffects?.motion,
+        emote: currentEffects?.emote,
+    };
 }
 
 export function stageSprites(frames, cursor, room, assets, directed, viewer = '') {

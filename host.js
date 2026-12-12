@@ -7,10 +7,10 @@ const PROMPT_KEY = 'lantern-vn-performance';
 export const assetFile = name => new URL(`./assets/${name}`, import.meta.url).href;
 
 export const demoChat = Object.freeze([
-    { name: DEMO_ACTOR, mes: '（雨水在玻璃上蜿蜒而下，书店的灯一盏盏亮了起来。）' },
-    { name: DEMO_ACTOR, mes: '<林汐>「你终于来了。我还以为今天等不到你了。」</林汐>' },
-    { name: DEMO_ACTOR, mes: '（她从旧书里抽出一封没有署名的信，指尖停在火漆上。）' },
-    { name: DEMO_ACTOR, mes: '<林汐>「这封信在我这里放了七年。今晚，要和我一起打开它吗？」</林汐>' },
+    { name: DEMO_ACTOR, mes: '[[weather:rain]]（雨水在玻璃上蜿蜒而下，书店的灯一盏盏亮了起来。）' },
+    { name: DEMO_ACTOR, mes: '[[motion:nod]][[emote:sparkle]]<林汐>「你终于来了。我还以为今天等不到你了。」</林汐>' },
+    { name: DEMO_ACTOR, mes: '[[fx:flash]]（她从旧书里抽出一封没有署名的信，指尖停在火漆上。）' },
+    { name: DEMO_ACTOR, mes: '[[motion:lean]][[emote:ellipsis]]<林汐>「这封信在我这里放了七年。今晚，要和我一起打开它吗？」</林汐>' },
 ]);
 export const demoAssets = Object.freeze([
     { id: 'demo-sprite', kind: 'sprite', actor: DEMO_ACTOR, label: '静候', url: assetFile('bookseller.webp') },
@@ -83,6 +83,32 @@ export async function readImage(file) {
     return dataUrl;
 }
 
+function extractCardHints(context) {
+    const hints = [];
+    const summarize = card => {
+        if (!card || typeof card.name !== 'string' || !card.name.trim()) return;
+        const tags = Array.isArray(card.data?.tags) ? card.data.tags : Array.isArray(card.tags) ? card.tags : [];
+        const description = typeof card.description === 'string' ? card.description
+            : typeof card.data?.description === 'string' ? card.data.description : '';
+        hints.push({
+            name: card.name.trim().slice(0, 80),
+            tags: tags.filter(t => typeof t === 'string').slice(0, 16),
+            summary: description.trim().slice(0, 500),
+        });
+    };
+    if (context?.groupId != null && Array.isArray(context.groups) && Array.isArray(context.characters)) {
+        const group = context.groups.find(g => String(g?.id) === String(context.groupId));
+        const members = Array.isArray(group?.members) ? group.members : [];
+        for (const avatar of members.slice(0, 8)) {
+            const card = context.characters.find(c => c?.avatar === avatar);
+            if (card) summarize(card);
+        }
+    } else if (context?.characters && context.characterId != null) {
+        summarize(context.characters[context.characterId]);
+    }
+    return hints;
+}
+
 export function createHost(getContext) {
     let promptInUse = '';
     const host = {
@@ -99,6 +125,7 @@ export function createHost(getContext) {
                 key: JSON.stringify([owner, id]), title: String(id),
                 actor: context.name2 || character?.name || '',
                 viewer: typeof context.name1 === 'string' ? context.name1.trim() : '',
+                cardHints: extractCardHints(context),
                 chat: context.chat ?? [], room: context.chatMetadata?.[STORE] ?? {},
             };
         },
