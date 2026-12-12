@@ -1,3 +1,5 @@
+import { cgImg2ImgSettings } from './preferences.js';
+
 // A group is one uninterrupted pose, never a global lookup by pose name.
 // The group and seed are saved with the plan before remote tagging or drawing.
 export const alternate = variant => variant === 'deep' ? 'shallow' : variant === 'shallow' ? 'deep' : null;
@@ -129,4 +131,36 @@ export function cgReference(item, ledger) {
             && entry.signature !== item.signature && alternate(entry.visual.variant) && job.tags?.[entry.id]?.positive);
         if (other) return job.tags[other.id].positive;
     }
+}
+
+// The first saved image is the source even if the user drew the variants
+// out of order. Save only its ID. Never attach image bytes to tags or recipes.
+export async function generateArtwork(host, payload, recipe, assetId, settings, signal, cache) {
+    const group = recipe.cgGroup;
+    if (recipe.kind !== 'cg' || !recipe.nsfwActive || !group?.id) return host.generate(payload, signal);
+    const members = host.library().filter(asset => asset.kind === 'cg'
+        && asset.recipe?.cgGroup?.id === group.id && asset.recipe.cgGroup.seed === group.seed);
+    // Older versions stored the library newest first, without a reference ID.
+    const sourceId = members.find(asset => asset.recipe.cgSourceId)?.recipe.cgSourceId
+        || members.at(-1)?.id || assetId;
+    recipe.cgSourceId = sourceId;
+    if (sourceId === assetId) {
+        const image = await host.generate(payload, signal);
+        if (cache) Object.assign(cache, { id: sourceId, image });
+        return image;
+    }
+    const source = members.find(asset => asset.id === sourceId);
+    if (!source) throw new Error('本组首图已移除，请先重新绘制首图。');
+    let image;
+    try {
+        image = cache?.id === sourceId ? cache.image : await host.readCgReference(source.url, signal);
+        signal?.throwIfAborted();
+        if (!/^data:image\/png;base64,iVBORw0KGgo[A-Za-z0-9+/=]+$/.test(image)) throw new Error('Invalid PNG');
+    } catch (error) {
+        if (signal?.aborted) throw error;
+        throw new Error('无法读取本组首图「' + source.label + '」，请先同步或重绘首图。');
+    }
+    if (cache) Object.assign(cache, { id: sourceId, image });
+    const img2img = { image: image.slice(image.indexOf(',') + 1), ...cgImg2ImgSettings(settings.cgImg2Img) };
+    return host.generate({ ...payload, img2img }, signal);
 }

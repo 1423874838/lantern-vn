@@ -563,6 +563,16 @@ export const BACKGROUND_PARAMS = Object.freeze({
     sampler: 'k_euler', scheduler: 'karras', steps: 28, scale: 5.5, cfgRescale: 0, varietyBoost: true,
 });
 
+export const CG_IMG2IMG = Object.freeze({ strength: 0.45, noise: 0 });
+
+export function cgImg2ImgSettings(input) {
+    const ratio = (value, fallback) => Number.isFinite(value) && value >= 0 && value <= 1 ? value : fallback;
+    return {
+        strength: ratio(input?.strength, CG_IMG2IMG.strength),
+        noise: ratio(input?.noise, CG_IMG2IMG.noise),
+    };
+}
+
 export function defaultPreferences() {
     return {
         autoplayMs: 1900,
@@ -582,6 +592,7 @@ export function defaultPreferences() {
             model: 'nai-diffusion-4-5-full',
             spriteModel: 'nai-diffusion-5-full',
             cgModel: 'nai-diffusion-5-full',
+            cgImg2Img: { ...CG_IMG2IMG },
             backgroundModel: 'nai-diffusion-4-5-full',
             sampler: 'k_euler_ancestral', scheduler: 'karras', steps: 28, scale: 5, cfgRescale: 0,
             backgroundParams: { ...BACKGROUND_PARAMS }, sizes: structuredClone(IMAGE_SIZES),
@@ -630,6 +641,7 @@ export function normalizePreferences(input) {
         backgroundNegative: typeof savedNovel.backgroundNegative === 'string' ? savedNovel.backgroundNegative : defaults.novel.backgroundNegative,
         spriteModel: savedNovel.spriteModel || defaults.novel.spriteModel,
         cgModel: savedNovel.cgModel || defaults.novel.cgModel,
+        cgImg2Img: cgImg2ImgSettings(savedNovel.cgImg2Img),
         backgroundModel: savedNovel.backgroundModel || defaults.novel.backgroundModel,
         backgroundParams: { ...BACKGROUND_PARAMS, ...legacyParams, ...savedNovel.backgroundParams },
         sizes: { ...defaults.novel.sizes, ...savedNovel.sizes },

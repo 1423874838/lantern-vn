@@ -1,7 +1,7 @@
 import { artworkFor, buildImageRequest, buildStory, filterStory, isViewerName, KINDS, MODELS, normalizeLabel, SIZE } from './story.js';
 import { createHost, demoAssets, demoChat, demoReply, readImage } from './host.js';
 import { actorNamesMatch, bookAt, describeVisual, effectiveCues, makeBatchTags, makeTags, planReply, previousSpriteId, replySegments, reusableAsset, reuseCatalog, stageSprites, studioSprite, VISUAL_FIELDS, visualState } from './director.js';
-import { carryCgAssets, cgReference, variantLabel } from './cg-variants.js';
+import { carryCgAssets, cgReference, generateArtwork, variantLabel } from './cg-variants.js';
 import { imageSeed, recordImageSeed } from './image-seed.js';
 import { modelForKind } from './preferences.js';
 import { isV5 } from './providers.js';
@@ -633,6 +633,7 @@ class Theater {
                     return;
                 }
                 // 阶段 3：NAI 出图中（仅调用 NovelAI 接口，绝不再调用副 API）
+                const cgCache = {};
                 let doneImages = 0;
                 this.setProgress(`NAI 出图中 (${doneImages}/${totalNeeded})`);
                 for (const item of pendingItems) {
@@ -653,7 +654,7 @@ class Theater {
                     this.setProgress(`NAI 出图中 (${doneImages}/${totalNeeded})`);
                     try {
                         const payload = buildImageRequest(recipe, settings.novel);
-                        const image = await this.host.generate(payload, signal);
+                        const image = await generateArtwork(this.host, payload, recipe, item.assetId, settings.novel, signal, cgCache);
                         signal.throwIfAborted();
                         await recordImageSeed(recipe, image);
                         signal.throwIfAborted();
@@ -1608,7 +1609,9 @@ class Theater {
                         top.append(draw);
                     }
                     if (linked) {
-                        top.append(element('span', 'lv-dir-asset', `素材：${linked.label}`));
+                        const source = linked.recipe?.cgSourceId;
+                        const role = !source ? '' : source === linked.id ? ' · 参考首图' : ' · img2img';
+                        top.append(element('span', 'lv-dir-asset', `素材：${linked.label}${role}`));
                         if (linked.recipe && !this.demo) {
                             const redrawBtn = button('重绘', () => void this.redrawAsset(linked));
                             redrawBtn.disabled = Boolean(this.imageRequest || this.directionRequest || this.saving || this.suggesting);
@@ -1976,13 +1979,14 @@ class Theater {
         this.syncForm();
         this.announce('正在请求 NovelAI 生成图片…');
         try {
-            const dataUrl = await this.host.generate(payload, controller.signal);
-            controller.signal.throwIfAborted();
+            const assetId = crypto.randomUUID();
             const recipe = { ...values, seed: payload.seed };
+            const dataUrl = await generateArtwork(this.host, payload, recipe, assetId, this.settings.novel, controller.signal);
+            controller.signal.throwIfAborted();
             if (spriteState?.stateKey) recipe.spriteState = { actor: spriteState.actor, stateKey: spriteState.stateKey };
             await recordImageSeed(recipe, dataUrl);
             controller.signal.throwIfAborted();
-            this.pending = { dataUrl, recipe, values, transparent: payload.transparent };
+            this.pending = { assetId, dataUrl, recipe, values, transparent: payload.transparent };
             this.announce('已生成，请预览后保存。');
         } catch (error) {
             this.announce(controller.signal.aborted ? '已取消等待。' : error.message || '生图失败。');
@@ -2192,11 +2196,11 @@ class Theater {
         if (this.drawer === 'direction') this.renderDirection();
         this.announce(`正在按最新设置重绘${KINDS[kind]}「${asset.label}」…`);
         try {
-            const dataUrl = await this.host.generate(payload, controller.signal);
+            const recipe = { ...asset.recipe, ...values, model, seed: payload.seed };
+            const dataUrl = await generateArtwork(this.host, payload, recipe, asset.id, this.settings.novel, controller.signal);
             controller.signal.throwIfAborted();
             const url = await this.host.saveImage(dataUrl, controller.signal);
             controller.signal.throwIfAborted();
-            const recipe = { ...asset.recipe, ...values, model, seed: payload.seed };
             await recordImageSeed(recipe, dataUrl);
             controller.signal.throwIfAborted();
             if (!this.host.updateAsset(asset.id, { url, recipe })) throw new Error('原素材已移除，未替换其他图片。');
@@ -2220,7 +2224,7 @@ class Theater {
         try {
             const url = await this.host.saveImage(pending.dataUrl);
             const { kind, label, actor } = pending.values;
-            this.host.addAsset({ id: crypto.randomUUID(), kind, label, actor: kind === 'sprite' ? actor : '', url, recipe: pending.recipe });
+            this.host.addAsset({ id: pending.assetId || crypto.randomUUID(), kind, label, actor: kind === 'sprite' ? actor : '', url, recipe: pending.recipe });
             this.pending = null;
             this.filter = kind;
             this.openPane('library');

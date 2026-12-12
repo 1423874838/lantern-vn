@@ -340,10 +340,22 @@ export function createHost(getContext) {
             const key = readKey('novelai');
             // Always route V5 via official NovelAI API; also route V4/V4.5/V3 directly when a NovelAI Key is configured
             // (avoids 404 on TauriTavern where /api/novelai/generate-image is not implemented).
+            if (body.img2img && !key) throw new Error('CG 差分图生图需要在「设置 → NovelAI」填写本机 Key。');
             if (isV5(body.model) || key) return generateNovelDirect(getContext(), body, signal, fetch, key);
             return generateImage(getContext(), body, signal);
         },
         saveImage(data, signal) { return saveImage(getContext(), data, signal); },
+        async readCgReference(path, signal) {
+            const url = safeHostImage(path);
+            if (!url) throw new Error('首图路径无效。');
+            const response = await fetch(url, { signal, redirect: 'error', credentials: 'same-origin' });
+            if (!response.ok) throw new Error('无法读取首图。');
+            const file = await response.blob();
+            // Some local asset servers omit the PNG content type.
+            const image = await readImage(file.type === 'image/png' ? file : file.slice(0, file.size, 'image/png'));
+            signal?.throwIfAborted();
+            return image;
+        },
         async hasImage(path, signal) {
             const url = safeHostImage(path);
             if (!url) return false;

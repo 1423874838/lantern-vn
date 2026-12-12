@@ -192,7 +192,12 @@ export async function novelPng(response) {
 
 export function novelPacket(body) {
     const { prompt, negative_prompt, model, sampler, scheduler, steps, scale, width, height, seed, transparent } = body;
+    const action = body.img2img ? 'img2img' : 'generate';
     const sampling = {
+        ...(body.img2img ? {
+            image: body.img2img.image, strength: body.img2img.strength, noise: body.img2img.noise,
+            extra_noise_seed: seed,
+        } : {}),
         cfg_rescale: body.cfg_rescale ?? 0,
         ...(sampler === 'k_euler_ancestral' ? { deliberate_euler_ancestral_bug: false, prefer_brownian: true } : {}),
     };
@@ -204,7 +209,7 @@ export function novelPacket(body) {
     if (isV5(model)) {
         const transparency = transparent ? { straight_alpha: true, tag_hint_transparent_background: true } : {};
         return {
-            input: prompt, model, action: 'generate',
+            input: prompt, model, action,
             parameters: {
                 params_version: 4, width, height, scale, sampler, steps, seed, n_samples: 1, noise_schedule: 'karras',
                 ucPreset: 0, qualityToggle: false, negative_prompt,
@@ -215,7 +220,7 @@ export function novelPacket(body) {
     }
     if (isV4(model)) {
         return {
-            input: prompt, model, action: 'generate',
+            input: prompt, model, action,
             parameters: {
                 params_version: 3, width, height, scale, sampler, steps, seed, n_samples: 1, noise_schedule: scheduler,
                 ucPreset: 3, qualityToggle: false, ...sampling, dynamic_thresholding: false, controlnet_strength: 1,
@@ -226,7 +231,7 @@ export function novelPacket(body) {
         };
     }
     return {
-        input: prompt, model, action: 'generate',
+        input: prompt, model, action,
         parameters: {
             params_version: 1, width, height, scale, sampler, steps, seed, n_samples: 1, noise_schedule: scheduler,
             ucPreset: 0, qualityToggle: false, ...sampling, sm: false, sm_dyn: false, negative_prompt,

@@ -288,6 +288,17 @@ export function showSettings(container, theater, selected = 'general') {
             }
             fields.cfgRescale = field('引导强度重缩放（CFG Rescale）', 'number', params.cfgRescale, { min: 0, max: 1, step: 0.01, required: true });
             fields.cfgRescale.parentElement.classList.add('lv-wide-field');
+            if (!bg) {
+                const section = node('div');
+                section.append(node('strong', 'CG 差分 · img2img'));
+                const hint = node('p', '同组首张图用文生图，后续差分都参考首图。强度越高，画面变化越大。噪声越高，新增细节越多。');
+                hint.className = 'lv-help';
+                section.append(hint);
+                panel.append(section);
+                const bounds = { min: 0, max: 1, step: 0.01, required: true };
+                fields.strength = add('重绘强度 Strength', 'number', options.cgImg2Img.strength, bounds, section);
+                fields.noise = add('噪声 Noise', 'number', options.cgImg2Img.noise, bounds, section);
+            }
             if (bg) {
                 fields.varietyBoost = field('多样性增强（V5 不适用）', 'checkbox', params.varietyBoost);
                 const preset = node('button', '载入 V4.5 背景参考参数');
@@ -314,6 +325,7 @@ export function showSettings(container, theater, selected = 'general') {
                 for (const name of ['steps', 'scale', 'cfgRescale']) params[name] = fields[name].valueAsNumber;
                 for (const name of ['sampler', 'scheduler']) params[name] = fields[name].value;
                 if (bg) params.varietyBoost = fields.varietyBoost.checked;
+                else novel.cgImg2Img = { strength: fields.strength.valueAsNumber, noise: fields.noise.valueAsNumber };
                 novel[bg ? 'backgroundPositive' : 'positive'] = fields.positive.value.trim();
                 novel[bg ? 'backgroundNegative' : 'negative'] = fields.negative.value.trim();
                 for (const kind of bg ? ['background'] : ['sprite', 'cg']) {
