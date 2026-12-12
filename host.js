@@ -8,9 +8,9 @@ export const assetFile = name => new URL(`./assets/${name}`, import.meta.url).hr
 
 export const demoChat = Object.freeze([
     { name: DEMO_ACTOR, mes: '（雨水在玻璃上蜿蜒而下，书店的灯一盏盏亮了起来。）' },
-    { name: DEMO_ACTOR, mes: '“你终于来了。我还以为今天等不到你了。”' },
+    { name: DEMO_ACTOR, mes: '<林汐>「你终于来了。我还以为今天等不到你了。」</林汐>' },
     { name: DEMO_ACTOR, mes: '（她从旧书里抽出一封没有署名的信，指尖停在火漆上。）' },
-    { name: DEMO_ACTOR, mes: '“这封信在我这里放了七年。今晚，要和我一起打开它吗？”' },
+    { name: DEMO_ACTOR, mes: '<林汐>「这封信在我这里放了七年。今晚，要和我一起打开它吗？」</林汐>' },
 ]);
 export const demoAssets = Object.freeze([
     { id: 'demo-sprite', kind: 'sprite', actor: DEMO_ACTOR, label: '静候', url: assetFile('bookseller.webp') },
@@ -98,6 +98,7 @@ export function createHost(getContext) {
             return {
                 key: JSON.stringify([owner, id]), title: String(id),
                 actor: context.name2 || character?.name || '',
+                viewer: typeof context.name1 === 'string' ? context.name1.trim() : '',
                 chat: context.chat ?? [], room: context.chatMetadata?.[STORE] ?? {},
             };
         },

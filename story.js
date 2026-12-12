@@ -13,6 +13,46 @@ export const SIZE = IMAGE_SIZES;
 export const DEMO_ACTOR = '林汐';
 
 const cuePattern = /\[\[(bg|background|sprite|cg)\s*:\s*([^\]\r\n]{1,100})\]\]/gi;
+const spokenBlock = /<([\p{L}\p{N}_][\p{L}\p{M}\p{N}_ .·'’\-]{0,63}|\{\{\s*user\s*\}\})\s*>([\s\S]*?)\\?<\/\1\s*>/giu;
+const controls = /<(details|think|analysis|ta_time|bbs_start|bbs_end|bbi_image|ournotes)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
+const markupNames = new Set(['a', 'b', 'blockquote', 'body', 'code', 'div', 'em', 'h1', 'h2', 'h3', 'h4', 'i', 'li', 'main',
+    'ol', 'p', 'pre', 'q', 's', 'small', 'span', 'strong', 'sub', 'sup', 'table', 'td', 'th', 'tr', 'u', 'ul']);
+
+export function isViewerName(name, viewer = '') {
+    const target = normalizeLabel(name);
+    return Boolean(target && (target === normalizeLabel(viewer) || /^\{\{\s*user\s*\}\}$/i.test(target)
+        || ['user', 'player', 'viewer', '玩家', '用户', '我', '你'].includes(target)));
+}
+
+function sourceText(input) {
+    const groups = Array.from(input.matchAll(/<ta_zh(?:\s[^>]*)?>([\s\S]*?)<\/ta_zh\s*>/gi), match => match[1]);
+    return (groups.length ? groups.join('\n') : input).replace(controls, '');
+}
+
+function clearFormatting(segment) {
+    return segment.replace(/!\[.*?\]\([^\r\n]*?\)/g, '').replace(/<br\s*\/?>|<\/?(?:p|div)\b[^>]*>/gi, '\n')
+        .replace(/<\/?(?:em|strong|b|i|span|small|q)\b[^>]*>/gi, '')
+        .replace(/(^|\s)(?:#{1,6}|>)\s+/gm, '$1').trim();
+}
+
+function dialogueBlocks(raw) {
+    const blocks = [];
+    let start = 0;
+    for (const match of raw.matchAll(spokenBlock)) {
+        const [, name, contents] = match;
+        const lower = name.toLowerCase();
+        if (markupNames.has(lower)) continue;
+        const inner = lower === 'ta_inner';
+        if (!inner && /^(ta_|bbs_|bbi_)/i.test(name)) continue;
+        const cleaned = clearFormatting(contents);
+        const quoted = /^(?:「[\s\S]*」|『[\s\S]*』|“[\s\S]*”|"[\s\S]*")$/u.test(cleaned);
+        if (!inner && !quoted) continue;
+        blocks.push({ text: raw.slice(start, match.index) }, { text: cleaned, type: inner ? 'inner' : 'speech', name: name.trim() });
+        start = match.index + match[0].length;
+    }
+    blocks.push({ text: raw.slice(start) });
+    return blocks;
+}
 
 function splitBeats(text, speakers = new Map()) {
     const paragraphs = text.split(/\n+/).map(line => line.trim()).filter(Boolean);
@@ -55,7 +95,7 @@ export function normalizeLabel(name) {
     return String(name ?? '').normalize('NFKC').trim().toLowerCase();
 }
 
-export function buildStory(messages, otherActors = []) {
+export function buildStory(messages, otherActors = [], viewer = '') {
     const frames = [];
     const repeats = new Map();
     const speakers = new Map([...messages.filter(item => item && !item.is_user).map(item => item.name), ...otherActors]
@@ -63,39 +103,41 @@ export function buildStory(messages, otherActors = []) {
     let recentSpeaker = '';
     let background;
     let sprite;
+    let spriteActor = '';
     for (const [message, source] of messages.entries()) {
         if (!source || source.is_system || typeof source.mes !== 'string') continue;
         const key = messageKey(source);
         const occurrence = repeats.get(key) || 0;
         repeats.set(key, occurrence + 1);
         const role = source.is_user ? 'player' : 'actor';
-        const speaker = source.name || (role === 'player' ? '你' : '角色');
-        const text = source.mes.replace(/<(details|think|analysis)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
+        const text = sourceText(source.mes);
         let part = 0;
         let segmentOffset = 0;
         let end = 0;
         let cg;
         let hasVisualCue = false;
         function push(segment) {
-            const clean = segment.replace(/!\[.*?\]\([^\r\n]*?\)/g, '').replace(/<br\s*\/?>/gi, '\n')
-                .replace(/<\/?(?:em|strong|b|i|span|p|div|small|q)(?:\s[^>]*?)?>/gi, '')
-                .replace(/(^|\s)(?:#{1,6}|>)\s+/gm, '$1').trim();
-            const beats = splitBeats(clean, role === 'actor' ? speakers : undefined);
-            for (const { text: beat, segment, narration, speaker: identified } of beats) {
-                const castSpeaker = identified || speaker;
-                const isNarration = narration || ['旁白', 'narrator', 'narration'].includes(normalizeLabel(castSpeaker));
-                frames.push({
-                    id: `${key}-${occurrence}:${part++}`, message, segment: segmentOffset + segment, speaker: isNarration ? '旁白' : castSpeaker,
-                    role: isNarration ? 'narration' : role, sourceRole: role, actor: isNarration || role === 'player' ? recentSpeaker : castSpeaker,
-                    text: beat.replace(/\*\*([^*]+)\*\*|__([^_]+)__/g, '$1$2'),
-                    background, sprite: identified && identified !== recentSpeaker ? undefined : sprite, cg,
-                });
+            for (const block of dialogueBlocks(clearFormatting(segment))) {
+                const beats = splitBeats(clearFormatting(block.text), block.type ? undefined : speakers);
+                for (const { text: beat, segment, narration, speaker: identified } of beats) {
+                    let name = block.type === 'speech' ? block.name : narration ? '' : identified || '';
+                    const player = name && (role === 'player' || isViewerName(name, viewer));
+                    if (player && viewer) name = viewer;
+                    if (name && !player && normalizeLabel(name) !== normalizeLabel(recentSpeaker)) {
+                        if (spriteActor && spriteActor !== normalizeLabel(name)) sprite = undefined;
+                        recentSpeaker = name;
+                    }
+                    if (name && !player && sprite !== undefined) spriteActor = normalizeLabel(name);
+                    const kind = block.type === 'inner' ? 'inner' : name ? player ? 'player' : 'actor' : 'narration';
+                    frames.push({
+                        id: `${key}-${occurrence}:${part++}`, message, segment: segmentOffset + segment,
+                        speaker: kind === 'inner' ? '' : name, role: kind, sourceRole: role, actor: recentSpeaker,
+                        text: beat.replace(/\*\*([^*]+)\*\*|__([^_]+)__/g, '$1$2'),
+                        background, sprite, cg,
+                    });
+                }
+                if (beats.length) segmentOffset += beats.at(-1).segment + 1;
             }
-            if (beats.length) segmentOffset += beats.at(-1).segment + 1;
-        }
-        if (role === 'actor' && recentSpeaker !== speaker && !['旁白', 'narrator', 'narration'].includes(normalizeLabel(speaker))) {
-            recentSpeaker = speaker;
-            sprite = undefined;
         }
         for (const match of text.matchAll(cuePattern)) {
             push(text.slice(end, match.index));
@@ -106,7 +148,10 @@ export function buildStory(messages, otherActors = []) {
             const value = match[2].trim();
             const key = normalizeLabel(value);
             const cue = ['none', 'off', '无'].includes(key) ? null : value;
-            if (kind === 'sprite') sprite = cue;
+            if (kind === 'sprite') {
+                sprite = cue;
+                spriteActor = cue?.includes('/') ? normalizeLabel(cue.split('/')[0]) : '';
+            }
             else if (kind === 'cg') cg = cue;
             else background = cue;
         }
@@ -144,7 +189,7 @@ export function buildImageRequest(values, settings = {}) {
         sprite: ['solo, visual novel character sprite',
             transparent ? 'transparent background, has alpha, no floor, no cast shadow' : 'simple background'],
         background: ['visual novel background, scenery, no humans'],
-        cg: ['visual novel cg'],
+        cg: ['visual novel cg, pov, first-person perspective'],
     };
     const [width, height] = settings.sizes?.[kind] ?? SIZE[kind];
     if (![width, height].every(n => Number.isInteger(n) && n >= 64 && n <= 2048 && n % 64 === 0) || width * height > 3145728) {
@@ -152,9 +197,12 @@ export function buildImageRequest(values, settings = {}) {
     }
     const seed = values.seed === '' || values.seed == null ? crypto.getRandomValues(new Uint32Array(1))[0] : Number(values.seed);
     if (!Number.isInteger(seed) || seed < 0 || seed > 4294967295) throw new Error('种子必须是 0 到 4294967295 的整数。');
+    const fixed = settings.positive?.trim();
+    const base = kind === 'cg' ? [...hints.cg, fixed] : [fixed, ...hints[kind]];
     return {
-        prompt: [settings.positive?.trim(), ...hints[kind], kind !== 'background' && appearance?.trim(), prompt.trim()].filter(Boolean).join(', '),
+        prompt: [...base, kind !== 'background' && appearance?.trim(), prompt.trim()].filter(Boolean).join(', '),
         negative_prompt: [settings.negative?.trim() ?? 'text, watermark, logo', kind === 'background' && 'person, people, character',
+            kind === 'cg' && 'third-person view, over-the-shoulder shot, reflection of the viewpoint character',
             negative?.trim()].filter(Boolean).join(', '),
         model, width, height, seed, transparent, scale: settings.scale ?? 5, steps: settings.steps ?? 28,
         sampler: Object.hasOwn(SAMPLERS, settings.sampler) ? settings.sampler : 'k_euler_ancestral',

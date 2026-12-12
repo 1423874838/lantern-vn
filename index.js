@@ -1,4 +1,4 @@
-import { artworkFor, buildImageRequest, buildStory, KINDS, MODELS, SIZE } from './story.js';
+import { artworkFor, buildImageRequest, buildStory, isViewerName, KINDS, MODELS, SIZE } from './story.js';
 import { createHost, demoAssets, demoChat, readImage } from './host.js';
 import { bookAt, describeVisual, effectiveCues, makeTags, planReply, previousSpriteId, replySegments, reusableAsset, reuseCatalog, stageSprites, VISUAL_FIELDS, visualState } from './director.js';
 import { filterText } from './preferences.js';
@@ -191,7 +191,7 @@ class Theater {
     session() {
         if (!this.demo) return this.host.session();
         return {
-            key: 'demo', title: '雨夜来信', chat: this.previewChat, actor: '林汐',
+            key: 'demo', title: '雨夜来信', chat: this.previewChat, actor: '林汐', viewer: '你',
             room: { sprite: 'demo-sprite', background: 'demo-bg' },
         };
     }
@@ -211,11 +211,12 @@ class Theater {
         const session = this.session();
         const chat = session?.chat ?? [];
         const key = session?.key ?? '';
+        const viewer = session?.viewer ?? '';
         const changed = this.keyId !== key;
         const messages = chat.map(item => [item?.mes, item?.name, item?.is_user, item?.is_system, item?.send_date]);
         const regexKey = JSON.stringify(this.settings.regex);
         const same = (left, right) => left.length === right.length && !left.some((row, i) => row.some((value, j) => value !== right[i]?.[j]));
-        const edited = changed || !same(messages, this.cache) || regexKey !== this.lastRegex;
+        const edited = changed || viewer !== this.lastViewer || !same(messages, this.cache) || regexKey !== this.lastRegex;
         if (changed) this.directionRequest?.abort();
         if (edited && this.settings.regex.some(rule => rule.enabled) && !filtered) {
             if (this.filtering) return;
@@ -243,8 +244,9 @@ class Theater {
                 this.lastRegex = regexKey;
                 if (this.regexError) this.announce(this.regexError.message);
             }
-            this.frames = buildStory(this.filteredChat ?? chat, this.library().filter(asset => asset.kind === 'sprite').map(asset => asset.actor));
+            this.frames = buildStory(this.filteredChat ?? chat, this.library().filter(asset => asset.kind === 'sprite').map(asset => asset.actor), viewer);
             this.cache = messages;
+            this.lastViewer = viewer;
             if (changed) {
                 const saved = this.drafts.get(key) ?? '';
                 if (this.keyId) this.drafts.set(this.keyId, this.ui.input.value);
@@ -316,6 +318,7 @@ class Theater {
         if (!segments.length) { this.announce('请选中一条角色回复。'); return; }
         const origin = segments[0].id;
         const jobKey = origin.replace(/:\d+$/, '');
+        const viewer = session.viewer || '';
         const settings = structuredClone(this.settings);
         let profile;
         try { profile = this.activeProfile(); }
@@ -340,7 +343,7 @@ class Theater {
                 const previous = visualState(this.frames, origin, session.room.direction);
                 const memory = bookAt(floor, settings.useBook);
                 const reusable = reuseCatalog(this.host.library(), session.room.direction);
-                const plan = await planReply(complete, segments, previous, memory, settings.kinds, signal, { guide: settings.directorGuide, reusable });
+                const plan = await planReply(complete, segments, previous, memory, settings.kinds, signal, { guide: settings.directorGuide, reusable, viewer });
                 job = { plan: plan.map(item => ({ ...item, assetId: crypto.randomUUID() })), done: {}, reused: [], tags: {}, complete: plan.length === 0 };
                 await commit(job);
                 if (!plan.length) { this.announce('本回复没有需要更新的立绘、场景或 CG。'); return; }
@@ -352,6 +355,11 @@ class Theater {
             for (const [i, item] of job.plan.entries()) {
                 signal.throwIfAborted();
                 if (job.done[item.id]) continue;
+                if (item.kind === 'sprite' && isViewerName(item.visual.actor, viewer)) {
+                    job.skipped ||= [];
+                    if (!job.skipped.includes(item.id)) job.skipped.push(item.id);
+                    continue;
+                }
                 const library = this.host.library();
                 const cached = reusableAsset(item, reuseCatalog(library, this.session()?.room.direction));
                 const candidate = library.find(asset => asset.id === cached);
@@ -369,7 +377,7 @@ class Theater {
                     const prior = this.host.library().find(asset => asset.id === priorId)?.recipe;
                     if (!job.tags[item.id]) {
                         const priorSprite = prior ? { appearance: prior.appearance?.slice(0, 1000), tags: prior.prompt?.slice(0, 1500) } : null;
-                        const tags = await makeTags(complete, settings.templates[kind], item, segment, memory, signal, priorSprite, settings.tagGuide);
+                        const tags = await makeTags(complete, settings.templates[kind], item, segment, memory, signal, priorSprite, settings.tagGuide, viewer);
                         job.tags[item.id] = { ...tags, seed: prior?.seed ?? crypto.getRandomValues(new Uint32Array(1))[0] };
                         await commit(job);
                     }
@@ -387,12 +395,14 @@ class Theater {
                     assetId = item.assetId;
                 }
                 job.done[item.id] = assetId;
-                job.complete = Object.keys(job.done).length === job.plan.length;
                 await commit(job);
             }
+            job.complete = true;
+            await commit(job);
             const reused = job.reused?.length || 0;
-            this.announce(reused ? `已应用 ${job.plan.length} 项演出素材，其中 ${reused} 项复用已有图片。`
-                : `已应用 ${job.plan.length} 项演出素材。`);
+            const applied = Object.keys(job.done).length;
+            this.announce(reused ? `已应用 ${applied} 项演出素材，其中 ${reused} 项复用已有图片。`
+                : applied ? `已应用 ${applied} 项演出素材。` : '本回复没有需要更新的立绘、场景或 CG。');
         } catch (error) {
             this.announce(signal.aborted ? '已取消编排，已保存的素材可继续使用。' : error.message || '编排失败。');
         } finally {
@@ -412,14 +422,15 @@ class Theater {
         const shown = art.cg || art.background;
         showImage(this.ui.background, art.background);
         this.ui.cast.hidden = !!art.cg;
-        this.paintSprites(stageSprites(this.frames, this.cursor, room, assets, directed));
+        this.paintSprites(stageSprites(this.frames, this.cursor, room, assets, directed, session?.viewer));
         showImage(this.ui.cg, art.cg);
         this.ui.scene.textContent = shown?.label || '舞台';
         this.dialog.querySelector('[data-action="hideCg"]').hidden = !art.cg;
         this.ui.title.textContent = session?.title || '未打开聊天';
         this.ui.title.title = this.ui.title.textContent;
         this.ui.source.textContent = this.demo ? '示例剧本' : session?.actor || '当前酒馆聊天';
-        this.ui.speaker.textContent = frame?.speaker || '旁白';
+        this.ui.speaker.textContent = frame?.speaker || '';
+        this.ui.speaker.hidden = !frame?.speaker;
         this.ui.line.textContent = frame?.text || (session ? '此处还没有可播放的台词。' : '请回到酒馆选择一个角色或群聊。');
         this.ui.line.dataset.role = frame?.role || 'narration';
         this.ui.line.scrollTop = 0;
@@ -539,7 +550,7 @@ class Theater {
         if (this.demo) {
             this.ui.input.value = '';
             const start = this.previewChat.length;
-            this.previewChat.push({ name: '你', is_user: true, mes: text }, { name: '林汐', mes: '“好。那就从写下这封信的那天说起吧。”' });
+            this.previewChat.push({ name: '你', is_user: true, mes: text }, { name: '林汐', mes: '<林汐>「好。那就从写下这封信的那天说起吧。」</林汐>' });
             this.refresh(true);
             this.jump(this.frames.findIndex(frame => frame.message === start));
             return;
@@ -606,7 +617,7 @@ class Theater {
             const row = button('', () => { this.jump(index); this.openPane(null); });
             row.className = 'lv-history-row';
             row.toggleAttribute('aria-current', index === this.cursor);
-            row.append(element('strong', '', frame.speaker), element('span', '', frame.text));
+            row.append(element('strong', '', frame.speaker || (frame.role === 'inner' ? '内心话' : '旁白')), element('span', '', frame.text));
             return row;
         });
         list.replaceChildren(...(maxPage ? [pager, ...rows] : rows));
@@ -753,7 +764,7 @@ class Theater {
         const sprite = kind === 'sprite';
         this.ui.actorField.hidden = !sprite;
         this.ui.appearanceField.hidden = kind === 'background';
-        if (sprite && !form.actor.value) form.actor.value = this.frame()?.actor || this.session()?.actor || '';
+        if (sprite && !form.actor.value) form.actor.value = this.frame()?.actor || '';
         const canWrite = !this.demo && this.host.ready;
         const working = !!this.imageRequest || this.saving || this.suggesting;
         this.ui.generate.disabled = !canWrite || working;
@@ -792,12 +803,13 @@ class Theater {
             const segment = segments.find(item => item.frames.includes(frame.id));
             if (!segment) throw new Error('请定位到角色回复中的一段正文。');
             const profile = this.activeProfile();
+            const viewer = this.session()?.viewer || '';
             const complete = (...args) => this.host.complete(profile, ...args);
             const memory = bookAt(frame.message, this.settings.useBook);
             const previous = visualState(this.frames, segment.id, this.session()?.room.direction);
             const reusable = reuseCatalog(this.library(), this.session()?.room.direction);
             const plan = await planReply(complete, [segment], previous, memory, { [kind]: true }, undefined,
-                { guide: this.settings.directorGuide, reusable });
+                { guide: this.settings.directorGuide, reusable, viewer });
             if (!plan.length) { this.announce('这一段没有需要生成的同类画面。'); return; }
             const reused = this.library().find(asset => asset.id === reusableAsset(plan[0], reusable));
             if (reused && this.keyId === key && this.frame()?.id === frame.id && await this.host.hasImage(reused.url)) {
@@ -807,7 +819,7 @@ class Theater {
                 }
                 return;
             }
-            const tags = await makeTags(complete, this.settings.templates[kind], plan[0], segment, memory, undefined, null, this.settings.tagGuide);
+            const tags = await makeTags(complete, this.settings.templates[kind], plan[0], segment, memory, undefined, null, this.settings.tagGuide, viewer);
             if (this.keyId === key && form.kind.value === kind && form.prompt.value === original) {
                 form.prompt.value = tags.positive;
                 form.negative.value = tags.negative;
@@ -824,6 +836,10 @@ class Theater {
         if (this.demo || !this.host.ready || this.imageRequest || this.saving || this.suggesting) return;
         const values = this.values();
         if (!values.label) { this.announce('请填写素材名。'); return; }
+        if (values.kind === 'sprite' && isViewerName(values.actor, this.session()?.viewer)) {
+            this.announce('当前玩家采用第一人称视角，无需生成玩家立绘。');
+            return;
+        }
         let payload;
         try { payload = buildImageRequest(values, this.settings.novel); }
         catch (error) { this.announce(error.message); return; }

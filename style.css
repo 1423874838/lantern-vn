@@ -193,6 +193,7 @@
     scrollbar-width: thin;
 }
 .lv-line[data-role="narration"] { color: #dfd1d1; }
+.lv-line[data-role="inner"] { color: #d7c3dc; font-style: italic; }
 .lv-root .lv-arrow {
     position: absolute;
     right: 12px;

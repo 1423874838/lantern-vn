@@ -1,4 +1,4 @@
-import { artworkFor, KINDS, normalizeLabel } from './story.js';
+import { artworkFor, isViewerName, KINDS, normalizeLabel } from './story.js';
 import { composeDecisionPrompt, composeTagPrompt } from './preferences.js';
 
 const text = (value, limit = 200) => typeof value === 'string' ? value.trim().slice(0, limit) : '';
@@ -80,7 +80,9 @@ export function replySegments(frames, floor) {
         if (previous?.segment === beat.segment) {
             previous.text += '\n' + beat.text;
             previous.frames.push(beat.id);
-        } else groups.push({ id: beat.id, segment: beat.segment, actor: beat.actor, text: beat.text, frames: [beat.id] });
+        } else groups.push({ id: beat.id, segment: beat.segment, actor: beat.role === 'player' ? '' : beat.actor,
+            speaker: beat.speaker, viewerSpeaking: beat.role === 'player', inner: beat.role === 'inner',
+            text: beat.text, frames: [beat.id] });
     }
     return groups;
 }
@@ -104,7 +106,7 @@ function applyState(state, item) {
     else state.cg.push(item.signature);
 }
 
-export function validatePlan(raw, segments, previous, kinds, memory) {
+export function validatePlan(raw, segments, previous, kinds, memory, viewer) {
     const parsed = parseJson(raw);
     if (!Array.isArray(parsed?.segments)) throw new Error('副 API 未返回逐段演出判定。');
     const rows = new Map(parsed.segments.filter(row => row && typeof row.id === 'string').map(row => [row.id, row]));
@@ -120,6 +122,7 @@ export function validatePlan(raw, segments, previous, kinds, memory) {
             let visual, prior;
             if (kind === 'sprite') {
                 const actor = text(result.actor, 80) || segment.actor;
+                if (isViewerName(actor, viewer)) continue;
                 prior = Object.hasOwn(state.sprite, normalizeLabel(actor)) ? state.sprite[normalizeLabel(actor)] : null;
                 const identity = [memory?.after, memory?.before].flatMap(book => book?.npcs || [])
                     .find(person => normalizeLabel(person.name) === normalizeLabel(actor))?.appearance;
@@ -148,7 +151,7 @@ export function validatePlan(raw, segments, previous, kinds, memory) {
     return plan;
 }
 
-export async function planReply(completion, segments, state, memory, kinds, signal, { guide, reusable = [] } = {}) {
+export async function planReply(completion, segments, state, memory, kinds, signal, { guide, reusable = [], viewer = '' } = {}) {
     const plan = [];
     const working = structuredClone(state);
     for (let i = 0; i < segments.length; i += 12) {
@@ -158,20 +161,22 @@ export async function planReply(completion, segments, state, memory, kinds, sign
         const reusableVisuals = reusable.filter(entry => entry.kind !== 'sprite' || actors.has(normalizeLabel(entry.visual.actor)))
             .slice(0, 35).map(({ kind, visual }) => ({ kind, ...visual }));
         const result = await completion(composeDecisionPrompt(guide), {
-            allowedKinds: kinds, previous: { ...working, cg: working.cg.slice(-18) }, visualMemory: memory,
+            allowedKinds: kinds, previous: { ...working, cg: working.cg.slice(-18) }, visualMemory: memory, viewer: { name: viewer },
             reusableVisuals,
-            segments: batch.map(segment => ({ id: segment.id, actor: segment.actor, text: segment.text.slice(0, 2200) })),
+            segments: batch.map(segment => ({ id: segment.id, actor: segment.actor, speaker: segment.speaker,
+                viewerSpeaking: segment.viewerSpeaking, inner: segment.inner, text: segment.text.slice(0, 2200) })),
         }, signal, { maxTokens: 4200 });
-        const approved = validatePlan(result, batch, working, kinds, memory);
+        const approved = validatePlan(result, batch, working, kinds, memory, viewer);
         for (const item of approved) applyState(working, item);
         plan.push(...approved);
     }
     return plan;
 }
 
-export async function makeTags(completion, template, item, segment, memory, signal, priorSprite = null, guide) {
-    const raw = await completion(composeTagPrompt(template, guide), {
+export async function makeTags(completion, template, item, segment, memory, signal, priorSprite = null, guide, viewer = '') {
+    const raw = await completion(composeTagPrompt(template, guide, item.kind), {
         kind: item.kind, acceptedChange: item.visual, visualMemory: memory, priorSprite,
+        viewer: { name: viewer, camera: item.kind === 'cg' ? 'first-person' : undefined },
         text: segment.text.slice(0, 2800),
     }, signal);
     const parsed = parseJson(raw);
@@ -223,13 +228,13 @@ export function effectiveCues(frames, cursor, ledger) {
     return { background, sprite: sprites.get(normalizeLabel(actor)), sprites, cg };
 }
 
-export function stageSprites(frames, cursor, room, assets, directed) {
+export function stageSprites(frames, cursor, room, assets, directed, viewer = '') {
     const frame = frames[cursor];
     const views = new Map();
     const active = normalizeLabel(frame?.actor);
     const talking = frame?.role === 'actor' ? normalizeLabel(frame.speaker) : '';
     const pick = asset => {
-        if (!asset) return;
+        if (!asset || isViewerName(asset.actor, viewer)) return;
         const actor = normalizeLabel(asset.actor) || active;
         if (!views.has(actor) && views.size < 3) views.set(actor, { asset, actor, speaking: Boolean(talking && talking === actor) });
     };

@@ -211,7 +211,7 @@ export function showSettings(container, theater, selected = 'general') {
         output.rows = 12;
         const refresh = () => {
             output.value = target.value === 'decision' ? composeDecisionPrompt(decision.value.trim())
-                : composeTagPrompt(prompts[target.value].value.trim(), common.value.trim());
+                : composeTagPrompt(prompts[target.value].value.trim(), common.value.trim(), target.value);
         };
         for (const field of [decision, common, ...Object.values(prompts)]) field.addEventListener('input', refresh);
         target.addEventListener('change', refresh);
