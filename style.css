@@ -1251,8 +1251,6 @@
         --lv-right: max(14px, env(safe-area-inset-right));
         --lv-bottom-size: calc(104px + env(safe-area-inset-bottom));
     }
-    .lv-sprite-slot { width: min(132vw, 670px); height: 97%; bottom: -6%; }
-    .lv-cast[data-count="2"] .lv-sprite-slot, .lv-cast[data-count="3"] .lv-sprite-slot { width: min(94vw, 580px); }
     .lv-story-area { padding-bottom: 3px; }
     .lv-line { font-size: 18px; line-height: 1.65; }
     .lv-arrow { right: 0; bottom: 5px; }
@@ -1298,7 +1296,6 @@
     }
     .lv-brand > div, .lv-tool-suffix, .lv-exit-label { display: none; }
     .lv-logo { height: 34px; width: 25px; }
-    .lv-sprite-slot { height: 96%; bottom: -11%; }
     .lv-heading { padding: 0; border: none; }
     .lv-tools button, .lv-tools .lv-close { flex-direction: row; width: auto; gap: 5px; padding: 5px 8px; font-size: 12px; min-height: 36px; }
     .lv-tools .lv-close::before { display: none; }
@@ -1317,9 +1314,29 @@
     .lv-root .lv-composer input { font-size: 14px; padding-inline: 6px; }
     .lv-composer .lv-primary svg { display: none; }
 }
-@media (max-width: 700px) {
-    .lv-sprite-slot[data-companion="true"] .lv-portrait { top: 13%; }
-    .lv-cast[data-count="2"] .lv-sprite-slot:not([data-companion="true"]) { bottom: 1%; }
+/* Fit mobile portraits to the visible stage. Dialogue still overlays the
+   lower part of the image, but the input bar no longer clips it. */
+@media (max-width: 820px), (max-height: 500px) and (orientation: landscape), (hover: none) and (pointer: coarse) {
+    .lv-cast {
+        inset: var(--lv-top-size) env(safe-area-inset-right) var(--lv-bottom-size) env(safe-area-inset-left);
+        transition: opacity 380ms ease, top 240ms var(--lv-ease), bottom 240ms var(--lv-ease);
+    }
+    .lv-ui-hidden .lv-cast { top: 0; bottom: 0; }
+    .lv-sprite-slot {
+        bottom: 0;
+        height: 96%;
+        width: min(67%, 670px);
+        transform-origin: center bottom;
+    }
+    .lv-sprite-slot[data-visible="false"] { transform: translateX(-50%) scale(.88); }
+    .lv-cast[data-count="2"] .lv-sprite-slot,
+    .lv-cast[data-count="3"] .lv-sprite-slot { width: min(50%, 580px); }
+    .lv-sprite-slot[data-companion="true"] .lv-portrait { top: 30%; }
+}
+@media (max-width: 650px) {
+    /* Phone layouts can use the full width up to the actors' outer edges. */
+    .lv-sprite-slot { width: 98%; }
+    .lv-cast[data-count="2"] .lv-sprite-slot { width: 66%; }
 }
 @media (max-width: 405px) {
     .lv-api-routes { grid-template-columns: minmax(0, 1fr); }
