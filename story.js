@@ -366,7 +366,8 @@ export function artworkFor(frame, room, assets, directed = {}) {
     const actor = frame?.actor;
     const sprite = frame?.sprite === null ? null : byId(directed.sprite) || find('sprite', frame?.sprite, actor)
         || byId(room.cast?.find(item => item.actor === actor)?.id) || byId(room.sprite);
-    const background = frame?.background === null ? null : byId(directed.background) || find('background', frame?.background) || byId(room.background);
+    const background = frame?.background === null ? null : byId(directed.background) || find('background', frame?.background)
+        || byId(room.background) || byId(directed.openingBackground);
     return {
         sprite: scene?.sprite === null ? null : byId(scene?.sprite) || sprite,
         background: scene?.background === null ? null : byId(scene?.background) || background,

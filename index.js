@@ -218,6 +218,7 @@ class Theater {
         this.typing = null;
         this.lastPaintedFrameId = null;
         this.bgFadeTimer = null;
+        this.failedBackgrounds = new Set();
         this.fxTimer = null;
         this.activeDirectionJobKey = null;
         this.discardedJobs = new Set();
@@ -266,12 +267,13 @@ class Theater {
         form.model.addEventListener('change', () => this.syncForm());
         this.ui.cue.addEventListener('change', () => void this.mutateRoom(room => { room.cues = this.ui.cue.checked; }));
         this.ui.file.addEventListener('change', () => void this.importFile(this.ui.file.files[0]));
-        for (const node of [this.ui.background, this.ui.backgroundPrev, this.ui.cg, this.ui.cgAlt]) {
+        for (const node of [this.ui.cg, this.ui.cgAlt]) {
             node.addEventListener('error', () => { node.hidden = true; });
         }
     }
 
     show({ demo = false } = {}) {
+        this.failedBackgrounds.clear();
         const resuming = this.suspended;
         this.suspended = false;
         this.demo = (resuming ? this.demo : demo) || !this.host.session();
@@ -398,6 +400,8 @@ class Theater {
             this.lastViewer = viewer;
             if (changed) {
                 const saved = this.drafts.get(key) ?? '';
+                this.failedBackgrounds.clear();
+                this.paintBackground(null);
                 this.lastFxKey = null;
                 if (this.keyId) this.drafts.set(this.keyId, this.ui.input.value);
                 this.ui.input.value = saved;
@@ -564,7 +568,7 @@ class Theater {
             if (!job) {
                 this.setProgress(`整条编排中 · ${segments.length} 段`);
                 this.announce(`编排中：正在判定 ${segments.length} 段正文的演出变化…`);
-                const previous = visualState(this.frames, origin, session.room.direction);
+                const previous = this.previousVisuals(origin, session.room);
                 const { complete, memory, worldInfo } = await loadContext('direction');
                 const reusable = reuseCatalog(this.host.library(), session.room.direction);
                 const plan = await planReply(complete, segments, previous, memory, settings.kinds, signal, {
@@ -747,42 +751,77 @@ class Theater {
         }
     }
 
+    stageAssets() {
+        return this.library().filter(a => a.kind !== 'background' || (a.url && !this.failedBackgrounds.has(a.url)));
+    }
+
+    previousVisuals(origin, room) {
+        const backgrounds = this.stageAssets().filter(a => a.kind === 'background');
+        const state = visualState(this.frames, origin, room?.direction, new Set(backgrounds.map(a => a.id)));
+        const fallback = backgrounds.find(a => a.id === room?.background);
+        if (!state.background && fallback) {
+            state.background = describeVisual('background', fallback.visual) || describeVisual('background', { location: fallback.label });
+        }
+        return state;
+    }
+
     paintBackground(asset) {
         const curr = this.ui.background;
         const prev = this.ui.backgroundPrev;
         const nextUrl = asset?.url || '';
         const oldUrl = curr.getAttribute('src') || '';
+        if (this.pendingBackground?.getAttribute('src') === nextUrl) return;
+        if (this.pendingBackground) this.pendingBackground.onload = this.pendingBackground.onerror = null;
+        this.pendingBackground = null;
         if (!nextUrl) {
+            clearTimeout(this.bgFadeTimer);
+            curr.classList.remove('lv-bg-fadein');
             curr.hidden = true;
             curr.removeAttribute('src');
             prev.hidden = true;
             prev.removeAttribute('src');
             return;
         }
-        if (oldUrl === nextUrl) {
-            curr.hidden = false;
-            return;
-        }
-        if (oldUrl && this.settings.stageEffects) {
-            prev.src = oldUrl;
-            prev.hidden = false;
-            curr.classList.remove('lv-bg-fadein');
-            curr.src = nextUrl;
-            curr.hidden = false;
-            void curr.offsetWidth;
-            curr.classList.add('lv-bg-fadein');
+        if (oldUrl === nextUrl) return;
+
+        // Keep the decoded image mounted until its replacement is ready.
+        // A late load from a skipped page must never replace the current one.
+        const next = this.pendingBackground = new Image();
+        next.alt = '';
+        next.className = 'lv-background';
+        next.dataset.ui = 'background';
+        next.onload = () => {
+            next.onload = next.onerror = null;
+            if (this.pendingBackground !== next) return;
+            this.pendingBackground = null;
             clearTimeout(this.bgFadeTimer);
-            this.bgFadeTimer = setTimeout(() => {
-                prev.hidden = true;
-                prev.removeAttribute('src');
-                curr.classList.remove('lv-bg-fadein');
-            }, 620);
-        } else {
             prev.hidden = true;
             prev.removeAttribute('src');
-            curr.src = nextUrl;
-            curr.hidden = false;
-        }
+            this.ui.background = next;
+            if (!oldUrl || !this.settings.stageEffects) {
+                curr.replaceWith(next);
+                return;
+            }
+            prev.remove();
+            this.ui.backgroundPrev = curr;
+            curr.className = 'lv-background lv-background-prev';
+            curr.dataset.ui = 'backgroundPrev';
+            next.classList.add('lv-bg-fadein');
+            curr.after(next);
+            this.bgFadeTimer = setTimeout(() => {
+                curr.hidden = true;
+                curr.removeAttribute('src');
+                next.classList.remove('lv-bg-fadein');
+            }, 620);
+        };
+        next.onerror = () => {
+            next.onload = next.onerror = null;
+            if (this.pendingBackground !== next) return;
+            this.pendingBackground = null;
+            this.failedBackgrounds.add(nextUrl);
+            if (this.dialog.open) this.paint();
+        };
+        next.src = nextUrl;
     }
 
     paintCg(asset, alternate) {
@@ -886,15 +925,17 @@ class Theater {
     paint(fromEnd = false) {
         const frame = this.frame();
         const session = this.session();
-        const assets = this.library();
+        const assets = this.stageAssets();
         const room = session?.room ?? {};
-        const directed = effectiveCues(this.frames, this.cursor, room.direction, this.settings.autoInferEffects);
+        const backgrounds = new Set(assets.filter(a => a.kind === 'background').map(a => a.id));
+        const directed = effectiveCues(this.frames, this.cursor, room.direction, this.settings.autoInferEffects, backgrounds);
         if (this.demo && frame?.present) {
             directed.sprites.set('林汐', 'demo-sprite');
             directed.sprites.set('墨点', this.previewChat[frame.message].cat === 'nap' ? 'demo-nap' : 'demo-cat');
         }
         const isTransition = Boolean(directed.transition || (!directed.stageOnly && !directed.cg && !directed.present?.length && this.settings.autoInferEffects && isTransitionNarration(frame)));
-        const art = isTransition ? { sprite: null, background: null, cg: null } : artworkFor(frame, room, assets, directed);
+        const art = artworkFor(frame, room, assets, directed);
+        if (isTransition) art.cg = null;
         const availableCg = art.cg;
         if (this.hideCg) art.cg = null;
         const shown = art.cg || art.background;
@@ -2003,7 +2044,7 @@ class Theater {
             const complete = role => (...args) => this.host.complete(this.activeProfile(settings, role), ...args);
             const memory = bookAt(frame.message, this.settings.useBook);
             const worldInfo = await this.host.readWorldbooks(this.settings.worldbooks, [session.chat[frame.message]?.mes]);
-            const previous = visualState(this.frames, segment.id, session?.room.direction);
+            const previous = this.previousVisuals(segment.id, session?.room);
             const reusable = reuseCatalog(this.library(), session?.room.direction);
             const currentCg = kind === 'cg' && session?.room.direction?.[this.directionJobKeyFor(frame.message)]
                 ?.plan.find(item => item.cgGroup && item.frames.includes(frame.id));

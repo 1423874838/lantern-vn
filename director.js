@@ -135,7 +135,15 @@ export function replySegments(frames, floor) {
     return groups;
 }
 
-export function visualState(frames, origin, ledger) {
+// Reuse can give a task a different saved ID from the one in its plan.
+// Use the same usable background for planning and playback.
+function resolvedAssetId(job, item, availableBackgrounds) {
+    const id = job.done?.[item.id];
+    if (item.kind !== 'background' || !availableBackgrounds || availableBackgrounds.has(id)) return id;
+    return availableBackgrounds.has(item.assetId) ? item.assetId : undefined;
+}
+
+export function visualState(frames, origin, ledger, availableBackgrounds) {
     const states = { sprite: {}, background: null, cg: [], activeNsfwPosition: '' };
     const indices = new Map(frames.map((frame, index) => [frame.id, index]));
     const limit = indices.get(origin) ?? 0;
@@ -149,8 +157,8 @@ export function visualState(frames, origin, ledger) {
             }
         }
     }
-    const events = Object.values(ledger || {}).flatMap(job => job.plan
-        .filter(item => job.done?.[item.id] && indices.has(item.frame) && indices.get(item.frame) < limit));
+    const events = Object.values(ledger || {}).flatMap(job => job.plan.filter(item =>
+        indices.get(item.frame) < limit && resolvedAssetId(job, item, availableBackgrounds)));
     events.sort((a, b) => indices.get(a.frame) - indices.get(b.frame));
     for (const item of events) if (!item.cgGroup) applyState(states, item);
     states.activeCg = previousCgGroup(frames, limit, ledger);
@@ -348,6 +356,22 @@ export function validatePlan(raw, segments, previous, kinds, memory, viewer, { f
                 }
             }
         }
+        // Scene changes have their own timeline. Transitions and held CGs
+        // can hide actors, but must not swallow a supplied background cue.
+        const scene = row.background;
+        if (kinds.background && scene && (scene.changed === true || !state.background)) {
+            const prior = state.background;
+            const location = text(scene.location) || prior?.location || text(memory?.before?.location) || text(memory?.after?.location);
+            const same = normalizeLabel(location) === normalizeLabel(prior?.location);
+            const visual = { location, layout: text(scene.layout, 400) || (same ? prior?.layout : '') || '',
+                lighting: text(scene.lighting) || (same ? prior?.lighting : '') || '' };
+            const signature = visualSignature('background', visual);
+            if (signature && signature !== visualSignature('background', prior)) {
+                const item = { id: segment.id + '-background', frame: segment.id, frames: [...segment.frames], kind: 'background', signature, visual };
+                plan.push(item);
+                applyState(state, item);
+            }
+        }
         if (mode && !stageOnly) {
             activeCgItem = null;
             continue;
@@ -368,38 +392,20 @@ export function validatePlan(raw, segments, previous, kinds, memory, viewer, { f
             activeCgItem = null;
             state.activeNsfwPosition = '';
         }
-        for (const kind of ['background', 'cg']) {
-            if (!kinds[kind]) continue;
-            const result = row[kind];
-            if (kind === 'cg' ? result?.needed !== true : result?.changed !== true) continue;
-            let visual, prior;
-            if (kind === 'background') {
-                prior = state.background;
-                const location = text(result.location) || prior?.location || '';
-                const sameLocation = normalizeLabel(location) === normalizeLabel(prior?.location);
-                visual = { location, layout: text(result.layout, 400) || (sameLocation ? prior?.layout : '') || '',
-                    lighting: text(result.lighting) || (sameLocation ? prior?.lighting : '') || '' };
-                if (!visual.location) continue;
-            } else {
-                const position = text(result.position, 120);
-                const moment = text(result.moment, 230);
-                if (!moment && !position) continue;
-                visual = {
-                    location: text(result.location) || state.background?.location || '',
-                    moment: moment || position,
-                    ...(position ? { position } : {}),
-                };
-            }
-            const signature = kind === 'cg'
-                ? [visual.location, visual.position || visual.moment, ''].map(normalizeLabel).join('|')
-                : visualSignature(kind, visual);
-            if (prior && visualSignature(kind, prior) === signature || kind === 'cg' && state.cg.includes(signature)) continue;
-            const item = { id: `${segment.id}-${kind}`, frame: segment.id, frames: [...segment.frames], kind, signature, visual };
-            plan.push(item);
-            if (kind === 'cg') activeCgItem = item;
-            else if (kind === 'background') activeCgItem = null;
-            applyState(state, item);
-        }
+        if (!kinds.cg || cgRow?.needed !== true) continue;
+        const position = text(cgRow.position, 120);
+        const moment = text(cgRow.moment, 230);
+        if (!moment && !position) continue;
+        const visual = {
+            location: text(cgRow.location) || state.background?.location || '',
+            moment: moment || position,
+            ...(position ? { position } : {}),
+        };
+        const signature = [visual.location, visual.position || visual.moment, ''].map(normalizeLabel).join('|');
+        if (state.cg.includes(signature)) continue;
+        activeCgItem = { id: segment.id + '-cg', frame: segment.id, frames: [...segment.frames], kind: 'cg', signature, visual };
+        plan.push(activeCgItem);
+        applyState(state, activeCgItem);
     }
     return plan;
 }
@@ -562,14 +568,14 @@ export function previousSpriteId(frames, item, room) {
     return previous || room.cast?.find(member => actorNamesMatch(member.actor, actor))?.id;
 }
 
-export function effectiveCues(frames, cursor, ledger, inferEyes = false) {
+export function effectiveCues(frames, cursor, ledger, inferEyes = false, availableBackgrounds) {
     const marks = new Map();
     const effectMarks = new Map();
     const variants = new Map();
     let currentCg;
     for (const job of Object.values(ledger || {})) {
         for (const item of job.plan) {
-            const asset = job.done?.[item.id];
+            const asset = resolvedAssetId(job, item, availableBackgrounds);
             if (item.cgGroup) {
                 if (asset) variants.set(item.signature, asset);
                 if (item.frames.includes(frames[cursor]?.id)) currentCg = item;
@@ -634,6 +640,15 @@ export function effectiveCues(frames, cursor, ledger, inferEyes = false) {
             }
         }
     }
+    // Some saved replies start with dialogue and place their first backdrop
+    // a few beats later. Never take an establishing shot from another reply.
+    let openingBackground;
+    if (!background && frames[cursor]?.message != null) {
+        for (let i = cursor + 1; frames[i]?.message === frames[cursor].message; i++) {
+            openingBackground = marks.get(frames[i].id)?.background;
+            if (openingBackground) break;
+        }
+    }
     let cgAlt;
     // A directed pair is active even before the artwork is ready. Result
     // variants and their holds never inherit the previous motion cue.
@@ -649,7 +664,7 @@ export function effectiveCues(frames, cursor, ledger, inferEyes = false) {
         mangaContact: mangaContacts.has(mangaContact) && !currentEffects?.stageOnly && !currentEffects?.cgStill
             && !currentEffects?.transition && frames[cursor]?.role !== 'choices' ? mangaContact : undefined,
         cgAlt, cgStill: currentEffects?.cgStill, stageOnly: currentEffects?.stageOnly,
-        background, sprite: sprites.get(normalizeLabel(actor)), sprites, cg,
+        background, openingBackground, sprite: sprites.get(normalizeLabel(actor)), sprites, cg,
         exited, present, eyeState, rhythm: currentEffects?.rhythm,
         transition: Boolean(currentEffects?.transition),
         weather: hasWeather ? weather : undefined,
